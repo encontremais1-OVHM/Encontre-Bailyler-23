@@ -206,11 +206,12 @@ app.post("/internal/whatsapp/participants/remove",async(req,res)=>{
        !member||storedPhone!==payload.phone||!membership||!["removal_pending","joined"].includes(membership.status)){
       res.status(409).json({ok:false,error:"access_operation_context_mismatch"});return;
     }
-    await db.from("audit_logs").insert({
+    const removalAudit=await db.from("audit_logs").insert({
       member_id:operation.member_id,action:"whatsapp.access_operation_attempted",
       entity_type:"access_operation",entity_id:operation.id,
       new_values:{operation_type:"remove",attempt:Number(operation.attempts||0),group_id:group.id,executor:"railway_access_worker"},
-    }).catch((auditError:any)=>console.warn("Could not write WhatsApp removal attempt audit log",auditError));
+    });
+    if(removalAudit.error)console.warn("Could not write WhatsApp removal attempt audit log",removalAudit.error);
     const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",env.COMMUNITY_JID));
     if(result.status==="not_member"){
       await forwardParticipantEvents({action:"remove",id:group.external_group_id,participants:[payload.phone+"@s.whatsapp.net"]});
