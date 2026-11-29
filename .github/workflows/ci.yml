@@ -14,5 +14,5 @@ jobs:
           node-version: 22
       - run: npm install
       - run: npm audit --omit=dev --audit-level=high
-      - run: npm run test:coordinator\n      - run: npm run typecheck
+      - run: npm test\n      - run: npm run typecheck
       - run: npm run build
