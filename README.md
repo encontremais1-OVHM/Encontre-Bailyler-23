@@ -52,7 +52,7 @@ A API usa o protocolo interno WhatsApp Web de comunidades (`w:g2`) através do s
 - O resultado da chamada de adição/remoção é apenas uma operação submetida. **Nunca ativa nem termina uma assinatura por si só.**
 - A privacidade do destinatário e as regras do WhatsApp podem impedir a inclusão direta; o serviço não transforma uma resposta de convite/recusa em adesão confirmada.
 - A remoção da comunidade pede também remoção dos grupos ligados (`linked_groups=true`), conforme o protocolo WhatsApp Web.
-- Os eventos reais `group.participants.update` são assinados com HMAC e enviados para a Edge Function `whatsapp-confirmation`; a função valida a assinatura e confirma a adesão/remoção no Supabase.
+- Os eventos reais `group.participants.update` de entrada são assinados com HMAC e enviados para a Edge Function `whatsapp-confirmation`; os eventos de remoção são confirmados pelo RPC `confirm_whatsapp_participant_removed`, protegido para `service_role`.
 - Uma resposta HTTP de sucesso da operação nunca altera por si só o estado `joined`; a confirmação depende do evento real ou de reconciliação por snapshot.
 - A aplicação deve validar número, inscrição, assinatura, carência e grupo antes de atualizar o estado do membro.
 - A API key e a service-role key nunca podem ir para o browser. O frontend chama as Netlify Functions autenticadas, que fazem a comunicação servidor-a-servidor; os eventos do Baileys seguem assinados para a Edge Function `whatsapp-confirmation`.
@@ -91,3 +91,12 @@ Copiar `.env.example`:
 Baileys é uma biblioteca não oficial, sem afiliação ou suporte do WhatsApp. Mudanças no protocolo podem interromper o serviço e a automação pode expor a conta a restrições. A entrada direta pode ser recusada pelas configurações de privacidade do utilizador ou por limitações do WhatsApp; o serviço devolve o resultado da operação e não finge que a adesão foi concluída.
 
 A compilação valida os contratos TypeScript; a aprovação operacional exige emparelhar a conta administradora e testar QR, código, descoberta de comunidades, sincronização, entrada e remoção com um número de teste.
+
+
+## Access Orchestrator (rollout controlado)
+- O Supabase mantém a fila durável em `access_operations`; o Railway executa um único consumidor FIFO por sessão.
+- O consumidor usa os RPCs `claim_whatsapp_access_operation` e `finish_whatsapp_access_operation`, com lease/owner/token para reserva atómica e recuperação de processos interrompidos.
+- O worker consulta a fila a cada 10 segundos por defeito e executa no máximo uma operação por ciclo. O coordenador de sessão existente continua a serializar todas as mutações WhatsApp.
+- A confirmação de entrada continua a usar a Edge Function `whatsapp-confirmation`; remoções usam o RPC `confirm_whatsapp_participant_removed`. Uma resposta HTTP nunca marca a operação como concluída.
+- `ACCESS_WORKER_ENABLED=false` por defeito. Só mudar para `true` depois de aplicar e verificar a migration Supabase e fazer o deploy do backend. Não desativar os dispatchers antigos até completar os testes controlados e o cutover.
+- `ACCESS_WORKER_POLL_INTERVAL_MS=10000`, `ACCESS_WORKER_LEASE_SECONDS=180`.
