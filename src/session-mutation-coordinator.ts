@@ -128,6 +128,10 @@ export class SessionMutationCoordinator {
       await this.assertRunnable();
       this.inFlight = true;
       try {
+        // Persist the start timestamp before touching WhatsApp. If Railway
+        // restarts mid-operation, the next process still observes the cooldown.
+        this.state.lastMutationAt = Date.now();
+        await this.persist();
         const result = await task();
         if (this.state.circuitState === "half_open") {
           this.state.circuitState = "closed";
