@@ -26,7 +26,7 @@ Todas as rotas `/v1/*` exigem `x-api-key`.
 | Método | Endpoint | Descrição |
 |---|---|---|
 | GET | `/health` | Healthcheck |
-| GET | `/v1/session` | Estado da sessão |
+| GET | `/v1/session` | Estado da sessão |\n| GET | `/v1/access/orchestrator` | Estado da fila serial, pausa e circuit breaker |\n| POST | `/v1/access/orchestrator/pause` | Pausar/retomar mutações WhatsApp (não altera a fila durável) |
 | POST | `/v1/session/connect` | Iniciar ligação |
 | GET | `/v1/session/qr` | Obter QR em texto e Data URL |
 | POST | `/v1/session/pairing-code` | Pedir código de associação |
@@ -72,12 +72,12 @@ Copiar `.env.example`:
 2. Criar um Volume montado em `/data` (obrigatório para persistir a sessão).
 3. Definir todas as variáveis de ambiente.
 4. Healthcheck: `/health`.
-5. Manter apenas uma réplica (uma sessão WhatsApp por volume).
+5. Manter apenas uma réplica (uma sessão WhatsApp por volume).\n6. O coordenador serializa todas as mutações da sessão; o estado de pausa/circuit breaker fica persistido em `AUTH_DIR/access-orchestrator.json` no mesmo volume.\n7. A fila de operações de negócio continua persistida em `access_operations` no Supabase; após reinício, os workers existentes voltam a consultar operações elegíveis.
 6. Fazer deploy e emparelhar pelo QR ou código.
 7. Confirmar que a sessão continua ligada depois de restart.
 
 ## Testes obrigatórios antes de desligar o servidor antigo
-- CI: instalação, typecheck e build aprovados.
+- CI: instalação, testes do coordenador, typecheck e build aprovados.
 - Conta ligada corresponde ao número administrador esperado.
 - `GET /v1/community` identifica a comunidade principal e confirma que a conta é admin.
 - Teste de adicionar um número de teste e observar evento real de entrada.
