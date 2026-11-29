@@ -12,7 +12,9 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "postinstall": "node scripts/patch-baileys.mjs",
-    "test:coordinator": "tsx --test src/session-mutation-coordinator.test.ts"
+    "test:coordinator": "tsx --test src/session-mutation-coordinator.test.ts",
+    "test:access-worker": "tsx --test src/access-operation-worker.test.ts",
+    "test": "tsx --test src/*.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0",

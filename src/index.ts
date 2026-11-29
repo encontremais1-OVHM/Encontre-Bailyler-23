@@ -8,6 +8,8 @@ import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
 import {connect,status,currentQr,currentPairingCode,pairing,logout,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber,isParticipantInGroup} from "./whatsapp.js";
 import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
+import {AccessOperationWorker} from "./access-operation-worker.js";
+import {AccessOperationScheduler} from "./access-operation-scheduler.js";
 
 const env=z.object({
   PORT:z.coerce.number().int().positive().default(8080),
@@ -19,6 +21,9 @@ const env=z.object({
   WHATSAPP_MUTATION_COOLDOWN_MS:z.coerce.number().int().min(0).max(3600000).default(30000),
   WHATSAPP_RATE_LIMIT_COOLDOWN_MS:z.coerce.number().int().min(60000).max(86400000).default(21600000),
   WHATSAPP_MUTATION_QUEUE_MAX:z.coerce.number().int().min(1).max(500).default(100),
+  ACCESS_WORKER_ENABLED:z.enum(["true","false"]).default("false").transform(value=>value==="true"),
+  ACCESS_WORKER_POLL_INTERVAL_MS:z.coerce.number().int().min(1000).max(60000).default(10000),
+  ACCESS_WORKER_LEASE_SECONDS:z.coerce.number().int().min(30).max(900).default(180),
 }).parse(process.env);
 const db=createClient(env.SUPABASE_URL,env.SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
 type RawBodyRequest=Request&{rawBody?:Buffer};
@@ -30,6 +35,8 @@ const mutationCoordinator=new SessionMutationCoordinator({
   maxQueueSize:env.WHATSAPP_MUTATION_QUEUE_MAX,
 });
 const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.run(label,task);
+const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
+const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
 function auth(req:Request,res:Response,next:NextFunction){
   const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
@@ -158,6 +165,66 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
   }
 });
 
+app.post("/internal/whatsapp/participants/remove",async(req,res)=>{
+  try{
+    const raw=(req as RawBodyRequest).rawBody;
+    const supplied=String(req.header("x-encontre-signature")||"").toLowerCase();
+    if(!raw||!/^[a-f0-9]{64}$/.test(supplied)){res.status(401).json({ok:false,error:"invalid_internal_signature"});return;}
+    const secret=await webhookSecret();
+    const expected=createHmac("sha256",secret).update(raw).digest();
+    const actual=Buffer.from(supplied,"hex");
+    if(actual.length!==expected.length||!timingSafeEqual(actual,expected)){res.status(401).json({ok:false,error:"invalid_internal_signature"});return;}
+    const parsed=z.object({
+      event_id:z.string().min(1).max(128),
+      operation_id:z.string().uuid(),
+      group_id:z.string().endsWith("@g.us"),
+      group_type:z.enum(["community","subgroup"]),
+      phone:z.string().regex(/^\d{8,15}$/),
+    }).safeParse(req.body);
+    if(!parsed.success){res.status(422).json({ok:false,error:"invalid_internal_access_payload"});return;}
+    const payload=parsed.data;
+    const {data:operation,error:operationError}=await db.from("access_operations")
+      .select("id,member_id,whatsapp_group_id,operation_type,status,attempts")
+      .eq("id",payload.operation_id).maybeSingle();
+    if(operationError)throw operationError;
+    if(!operation||operation.operation_type!=="remove"||operation.status!=="processing"){
+      res.status(409).json({ok:false,error:"access_operation_not_dispatchable"});return;
+    }
+    const [groupResult,memberResult,membershipResult]=await Promise.all([
+      db.from("whatsapp_groups").select("id,external_group_id,group_type,is_active")
+        .eq("id",operation.whatsapp_group_id).maybeSingle(),
+      db.from("members").select("id,phone_e164,phone").eq("id",operation.member_id).maybeSingle(),
+      db.from("group_memberships").select("id,status")
+        .eq("member_id",operation.member_id).eq("whatsapp_group_id",operation.whatsapp_group_id).maybeSingle(),
+    ]);
+    if(groupResult.error)throw groupResult.error;
+    if(memberResult.error)throw memberResult.error;
+    if(membershipResult.error)throw membershipResult.error;
+    const group=groupResult.data,member=memberResult.data,membership=membershipResult.data;
+    const storedPhone=String(member?.phone_e164||member?.phone||"").replace(/\D/g,"");
+    if(!group||group.external_group_id!==payload.group_id||group.group_type!==payload.group_type||!group.is_active||
+       !member||storedPhone!==payload.phone||!membership||!["removal_pending","joined"].includes(membership.status)){
+      res.status(409).json({ok:false,error:"access_operation_context_mismatch"});return;
+    }
+    const removalAudit=await db.from("audit_logs").insert({
+      member_id:operation.member_id,action:"whatsapp.access_operation_attempted",
+      entity_type:"access_operation",entity_id:operation.id,
+      new_values:{operation_type:"remove",attempt:Number(operation.attempts||0),group_id:group.id,executor:"railway_access_worker"},
+    });
+    if(removalAudit.error)console.warn("Could not write WhatsApp removal attempt audit log",removalAudit.error);
+    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",env.COMMUNITY_JID));
+    if(result.status==="not_member"){
+      await forwardParticipantEvents({action:"remove",id:group.external_group_id,participants:[payload.phone+"@s.whatsapp.net"]});
+      res.status(200).json({ok:true,data:result,confirmation:"Absence verified against WhatsApp participant metadata and reconciled."});return;
+    }
+    res.status(202).json({ok:true,data:result,confirmation:"Removal request submitted; membership remains pending until WhatsApp confirms participant removal."});
+  }catch(error){
+    const failure=error as any;
+    console.error("Internal WhatsApp removal failed",{message:failure?.message??String(error),statusCode:failure?.output?.statusCode??failure?.statusCode??null});
+    res.status(502).json({ok:false,error:"internal_whatsapp_removal_failed",message:error instanceof Error?error.message:"Unknown error"});
+  }
+});
+
 async function forwardParticipantEvents(payload:any){
   const action=String(payload?.action||"");
   if(!["add","remove"].includes(action))return;
@@ -183,6 +250,15 @@ async function forwardParticipantEvents(payload:any){
       action,group_id:groupId,participant_jid:participantJid,
       event_id:crypto.randomUUID(),occurred_at:new Date().toISOString()
     };
+    if(action==="remove"){
+      const removalResponse=await fetch(env.SUPABASE_URL.replace(/\/+$/,"")+"/rest/v1/rpc/confirm_whatsapp_participant_removed",{
+        method:"POST",
+        headers:{"content-type":"application/json","apikey":env.SUPABASE_SERVICE_ROLE_KEY,"authorization":"Bearer "+env.SUPABASE_SERVICE_ROLE_KEY},
+        body:JSON.stringify({p_event_id:event.event_id,p_external_group_id:groupId,p_participant_phone:phone,p_occurred_at:event.occurred_at})
+      });
+      if(!removalResponse.ok)console.error("Supabase removal confirmation rejected",removalResponse.status,(await removalResponse.text()).slice(0,300));
+      continue;
+    }
     const raw=JSON.stringify(event);
     const signature=createHmac("sha256",secret).update(raw).digest("hex");
     const response=await fetch(env.SUPABASE_URL.replace(/\/+$/,"")+"/functions/v1/whatsapp-confirmation",{
@@ -200,6 +276,7 @@ void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
 app.get("/health",async(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected},orchestrator:await mutationCoordinator.readStatus()}));
 app.get("/v1/session",...secure,(_req,res)=>res.json({ok:true,data:{...status(),qrAvailable:Boolean(currentQr()),pairingCodeAvailable:Boolean(currentPairingCode())}}));
 app.get("/v1/access/orchestrator",...secure,async(_req,res)=>res.json({ok:true,data:await mutationCoordinator.readStatus()}));
+app.get("/v1/access/worker",...secure,(_req,res)=>res.json({ok:true,data:{...accessWorker.status(),scheduler:accessScheduler.status(),enabled:env.ACCESS_WORKER_ENABLED}}));
 app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
   const parsed=z.object({paused:z.boolean(),reason:z.string().max(300).optional()}).safeParse(req.body);
   if(!parsed.success){res.status(400).json({ok:false,error:"invalid_orchestrator_control"});return;}
@@ -288,4 +365,16 @@ app.post("/v1/community/participants/remove",...secure,async(req,res)=>{
   catch(e){res.status(502).json({ok:false,error:"community_remove_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{console.error("Unhandled API error",err);res.status(500).json({ok:false,error:"internal_error"});});
-app.listen(env.PORT,"0.0.0.0",()=>console.log("Encontre Mais community API listening on "+env.PORT));
+const server=app.listen(env.PORT,"0.0.0.0",()=>{
+  console.log("Encontre Mais community API listening on "+env.PORT);
+  if(env.ACCESS_WORKER_ENABLED){accessScheduler.start();console.log("Encontre+ Supabase access worker enabled",{pollIntervalMs:env.ACCESS_WORKER_POLL_INTERVAL_MS});}
+  else console.log("Encontre+ Supabase access worker disabled; enable ACCESS_WORKER_ENABLED=true only after the database migration is deployed.");
+});
+const shutdown=async(signal:string)=>{
+  console.log("Received "+signal+"; stopping Encontre+ access worker.");
+  await accessScheduler.stop();
+  server.close(()=>process.exit(0));
+  setTimeout(()=>process.exit(1),10000).unref();
+};
+process.once("SIGTERM",()=>void shutdown("SIGTERM"));
+process.once("SIGINT",()=>void shutdown("SIGINT"));
