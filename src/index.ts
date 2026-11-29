@@ -188,9 +188,9 @@ void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
   }
 }}).catch(e=>console.error("WhatsApp startup failed",e));
 
-app.get("/health",(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected},orchestrator:mutationCoordinator.snapshot()}));
+app.get("/health",async(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected},orchestrator:await mutationCoordinator.readStatus()}));
 app.get("/v1/session",...secure,(_req,res)=>res.json({ok:true,data:{...status(),qrAvailable:Boolean(currentQr()),pairingCodeAvailable:Boolean(currentPairingCode())}}));
-app.get("/v1/access/orchestrator",...secure,(_req,res)=>res.json({ok:true,data:mutationCoordinator.snapshot()}));
+app.get("/v1/access/orchestrator",...secure,async(_req,res)=>res.json({ok:true,data:await mutationCoordinator.readStatus()}));
 app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
   const parsed=z.object({paused:z.boolean(),reason:z.string().max(300).optional()}).safeParse(req.body);
   if(!parsed.success){res.status(400).json({ok:false,error:"invalid_orchestrator_control"});return;}
