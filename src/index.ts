@@ -29,33 +29,7 @@ const mutationCoordinator=new SessionMutationCoordinator({
   rateLimitCooldownMs:env.WHATSAPP_RATE_LIMIT_COOLDOWN_MS,
   maxQueueSize:env.WHATSAPP_MUTATION_QUEUE_MAX,
 });
-const sessionMutationPath=/^\\/(?:internal\\/whatsapp\\/participants\\/(?:add|remove)|v1\\/(?:groups\\/[^/]+\\/participants\\/(?:add|remove)|community\\/participants\\/(?:add|remove)|messages\\/send|session\\/(?:connect|logout|pairing-code)))$/;
-app.use((req,res,next)=>{
-  if(req.method!=="POST"||!sessionMutationPath.test(req.path)){next();return;}
-  const originalJson=res.json.bind(res);
-  res.json=((body:any)=>{
-    if(res.statusCode>=429||mutationCoordinator.isRateLimitPayload(body)){
-      void mutationCoordinator.openCircuit(JSON.stringify(body??{})).catch(error=>console.error("Could not persist WhatsApp circuit-breaker state",error));
-    }
-    return originalJson(body);
-  }) as typeof res.json;
-  void mutationCoordinator.run(req.path,()=>new Promise<void>(resolve=>{
-    let finished=false;
-    const finish=()=>{if(finished)return;finished=true;resolve();};
-    res.once("finish",finish);
-    res.once("close",finish);
-    next();
-  })).catch(error=>{
-    if(!res.headersSent){
-      res.status(503).json({
-        ok:false,
-        error:"whatsapp_session_mutation_paused",
-        message:error instanceof Error?error.message:"WhatsApp session mutation queue is unavailable",
-        orchestrator:mutationCoordinator.snapshot(),
-      });
-    }
-  });
-});
+const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.run(label,task);
 function auth(req:Request,res:Response,next:NextFunction){
   const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
@@ -145,7 +119,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
         return;
       }
     }
-    const result:any=await groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID);
+    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID));
     if(result.status==="already_member"||result.status==="added_verified"){
       // Membership was verified against fresh WhatsApp metadata. Confirm the
       // Community first, then the announcements group (a linked subgroup).
@@ -228,7 +202,7 @@ app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
   }
 });
 app.post("/v1/session/connect",...secure,async(_req,res)=>{
-  try{await connect();res.status(202).json({ok:true,data:status()});}
+  try{await runSessionMutation("session.connect",()=>connect());res.status(202).json({ok:true,data:status()});}
   catch(e){res.status(500).json({ok:false,error:"connect_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/session/qr",...secure,async(_req,res)=>{
@@ -238,11 +212,11 @@ app.get("/v1/session/qr",...secure,async(_req,res)=>{
 app.post("/v1/session/pairing-code",...secure,async(req,res)=>{
   const parsed=z.object({phoneNumber:z.string().regex(/^\+?[1-9]\d{7,14}$/)}).safeParse(req.body);
   if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
-  try{res.json({ok:true,data:{pairingCode:await pairing(parsed.data.phoneNumber.replace(/\D/g,""))}});}
+  try{res.json({ok:true,data:{pairingCode:await runSessionMutation("session.pairing-code",()=>pairing(parsed.data.phoneNumber.replace(/\D/g,"")))}});}
   catch(e){res.status(409).json({ok:false,error:"pairing_code_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.post("/v1/session/logout",...secure,async(_req,res)=>{
-  try{await logout();res.json({ok:true,data:status()});}
+  try{await runSessionMutation("session.logout",()=>logout());res.json({ok:true,data:status()});}
   catch(e){res.status(500).json({ok:false,error:"logout_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/community/diagnostics",...secure,async(_req,res)=>{
@@ -274,7 +248,7 @@ for(const action of ["add","remove"] as const){
     const parsed=participantBody.safeParse(req.body);
     if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
     try{
-      const result=await groupParticipantAction(String(req.params.jid),parsed.data.phoneNumber,action,env.COMMUNITY_JID);
+      const result=await runSessionMutation("group."+action+":"+String(req.params.jid),()=>groupParticipantAction(String(req.params.jid),parsed.data.phoneNumber,action,env.COMMUNITY_JID));
       res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de alteração de participação. Aguarde o evento real do WhatsApp ou reconcilie a lista de participantes."});
     }catch(e){res.status(502).json({ok:false,error:"group_participant_operation_failed",message:e instanceof Error?e.message:"Unknown error"});}
   });
@@ -290,18 +264,18 @@ app.get("/v1/groups/:jid/profile-picture",...secure,async(req,res)=>{
 app.post("/v1/messages/send",...secure,async(req,res)=>{
   const parsed=z.object({phoneNumber:z.string().regex(/^\+?[1-9]\d{7,14}$/),message:z.string().min(1).max(4000)}).safeParse(req.body);
   if(!parsed.success){res.status(400).json({ok:false,error:"invalid_message_request"});return;}
-  try{res.json({ok:true,data:await sendTextMessage(parsed.data.phoneNumber,parsed.data.message)});}
+  try{res.json({ok:true,data:await runSessionMutation("message.send:"+parsed.data.phoneNumber,()=>sendTextMessage(parsed.data.phoneNumber,parsed.data.message))});}
   catch(e){res.status(502).json({ok:false,error:"message_send_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 const participantBody=z.object({phoneNumber:z.string().regex(/^\+?[1-9]\d{7,14}$/)});
 app.post("/v1/community/participants/add",...secure,async(req,res)=>{
   const parsed=participantBody.safeParse(req.body);if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
-  try{const result=await participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"add");res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de adesão. Aguarde group.participants.update e reconcilie o membro no Supabase."});}
+  try{const result=await runSessionMutation("community.add:"+parsed.data.phoneNumber,()=>participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"add"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de adesão. Aguarde group.participants.update e reconcilie o membro no Supabase."});}
   catch(e){res.status(502).json({ok:false,error:"community_add_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.post("/v1/community/participants/remove",...secure,async(req,res)=>{
   const parsed=participantBody.safeParse(req.body);if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
-  try{const result=await participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"remove");res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de remoção. Aguarde group.participants.update e reconcilie o estado."});}
+  try{const result=await runSessionMutation("community.remove:"+parsed.data.phoneNumber,()=>participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"remove"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de remoção. Aguarde group.participants.update e reconcilie o estado."});}
   catch(e){res.status(502).json({ok:false,error:"community_remove_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{console.error("Unhandled API error",err);res.status(500).json({ok:false,error:"internal_error"});});
