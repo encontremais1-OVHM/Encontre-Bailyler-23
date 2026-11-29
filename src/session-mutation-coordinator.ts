@@ -125,8 +125,6 @@ export class SessionMutationCoordinator {
       if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
       await this.assertRunnable();
       this.inFlight = true;
-      this.state.lastMutationAt = Date.now();
-      await this.persist();
       try {
         const result = await task();
         if (this.state.circuitState === "half_open") {
@@ -137,12 +135,14 @@ export class SessionMutationCoordinator {
         await this.persist();
         return result;
       } catch (error) {
-        if (this.isRateLimit(error)) {
+        if (this.isRateLimit(error) || this.state.circuitState === "half_open") {
           await this.openCircuit(error instanceof Error ? error.message : String(error));
         }
         throw error;
       } finally {
         this.inFlight = false;
+        this.state.lastMutationAt = Date.now();
+        await this.persist();
       }
     });
     this.tail = execution.then(() => undefined, () => undefined);
