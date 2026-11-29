@@ -72,7 +72,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
     }
     const payload=parsed.data;
     const {data:operation,error:operationError}=await db.from("access_operations")
-      .select("id,member_id,whatsapp_group_id,operation_type,status,external_operation_id")
+      .select("id,member_id,whatsapp_group_id,operation_type,status,attempts,external_operation_id")
       .eq("id",payload.operation_id).maybeSingle();
     if(operationError)throw operationError;
     if(!operation||operation.operation_type!=="add"||operation.status!=="processing"){
@@ -119,6 +119,15 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
         return;
       }
     }
+    try{
+      await db.from("audit_logs").insert({
+        member_id:operation.member_id,
+        action:"whatsapp.access_operation_attempted",
+        entity_type:"access_operation",
+        entity_id:operation.id,
+        new_values:{operation_type:"add",attempt:Number(operation.attempts||0),group_id:group.id,group_type:group.group_type,executor:"railway_session_coordinator"},
+      });
+    }catch(auditError){console.warn("Could not write WhatsApp access attempt audit log",auditError);}
     const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID));
     if(result.status==="already_member"||result.status==="added_verified"){
       // Membership was verified against fresh WhatsApp metadata. Confirm the
