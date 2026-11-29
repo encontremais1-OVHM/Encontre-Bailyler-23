@@ -67,6 +67,8 @@ export class SessionMutationCoordinator {
   }
 
   private isRateLimit(error: unknown) {
+    const candidate = error as { statusCode?: number; output?: { statusCode?: number } } | null;
+    if (candidate?.statusCode === 429 || candidate?.output?.statusCode === 429) return true;
     const message = error instanceof Error ? error.message : String(error);
     return /rate.?overlimit|rate.?limit|too many requests|http\s*429|status.?code.?429/i.test(message);
   }
