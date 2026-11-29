@@ -7,6 +7,7 @@ import QRCode from "qrcode";
 import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
 import {connect,status,currentQr,currentPairingCode,pairing,logout,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber,isParticipantInGroup} from "./whatsapp.js";
+import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
 
 const env=z.object({
   PORT:z.coerce.number().int().positive().default(8080),
@@ -15,10 +16,46 @@ const env=z.object({
   COMMUNITY_JID:z.string().regex(/^\d+(?:-\d+)?@g\.us$/),
   SUPABASE_URL:z.string().url(),
   SUPABASE_SERVICE_ROLE_KEY:z.string().min(1),
+  WHATSAPP_MUTATION_COOLDOWN_MS:z.coerce.number().int().min(0).max(3600000).default(30000),
+  WHATSAPP_RATE_LIMIT_COOLDOWN_MS:z.coerce.number().int().min(60000).max(86400000).default(21600000),
+  WHATSAPP_MUTATION_QUEUE_MAX:z.coerce.number().int().min(1).max(500).default(100),
 }).parse(process.env);
 const db=createClient(env.SUPABASE_URL,env.SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
 type RawBodyRequest=Request&{rawBody?:Buffer};
 const app=express();app.disable("x-powered-by");app.use(helmet());app.use(express.json({limit:"256kb",verify:(req,_res,buffer)=>{(req as RawBodyRequest).rawBody=Buffer.from(buffer);}}));
+const mutationCoordinator=new SessionMutationCoordinator({
+  stateFile:path.join(env.AUTH_DIR,"access-orchestrator.json"),
+  minIntervalMs:env.WHATSAPP_MUTATION_COOLDOWN_MS,
+  rateLimitCooldownMs:env.WHATSAPP_RATE_LIMIT_COOLDOWN_MS,
+  maxQueueSize:env.WHATSAPP_MUTATION_QUEUE_MAX,
+});
+const sessionMutationPath=/^\\/(?:internal\\/whatsapp\\/participants\\/(?:add|remove)|v1\\/(?:groups\\/[^/]+\\/participants\\/(?:add|remove)|community\\/participants\\/(?:add|remove)|messages\\/send|session\\/(?:connect|logout|pairing-code)))$/;
+app.use((req,res,next)=>{
+  if(req.method!=="POST"||!sessionMutationPath.test(req.path)){next();return;}
+  const originalJson=res.json.bind(res);
+  res.json=((body:any)=>{
+    if(res.statusCode>=429||mutationCoordinator.isRateLimitPayload(body)){
+      void mutationCoordinator.openCircuit(JSON.stringify(body??{})).catch(error=>console.error("Could not persist WhatsApp circuit-breaker state",error));
+    }
+    return originalJson(body);
+  }) as typeof res.json;
+  void mutationCoordinator.run(req.path,()=>new Promise<void>(resolve=>{
+    let finished=false;
+    const finish=()=>{if(finished)return;finished=true;resolve();};
+    res.once("finish",finish);
+    res.once("close",finish);
+    next();
+  })).catch(error=>{
+    if(!res.headersSent){
+      res.status(503).json({
+        ok:false,
+        error:"whatsapp_session_mutation_paused",
+        message:error instanceof Error?error.message:"WhatsApp session mutation queue is unavailable",
+        orchestrator:mutationCoordinator.snapshot(),
+      });
+    }
+  });
+});
 function auth(req:Request,res:Response,next:NextFunction){
   const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
@@ -177,8 +214,19 @@ void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
   }
 }}).catch(e=>console.error("WhatsApp startup failed",e));
 
-app.get("/health",(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected}}));
+app.get("/health",(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected},orchestrator:mutationCoordinator.snapshot()}));
 app.get("/v1/session",...secure,(_req,res)=>res.json({ok:true,data:{...status(),qrAvailable:Boolean(currentQr()),pairingCodeAvailable:Boolean(currentPairingCode())}}));
+app.get("/v1/access/orchestrator",...secure,(_req,res)=>res.json({ok:true,data:mutationCoordinator.snapshot()}));
+app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
+  const parsed=z.object({paused:z.boolean(),reason:z.string().max(300).optional()}).safeParse(req.body);
+  if(!parsed.success){res.status(400).json({ok:false,error:"invalid_orchestrator_control"});return;}
+  try{
+    const data=await mutationCoordinator.setPaused(parsed.data.paused,parsed.data.reason);
+    res.json({ok:true,data});
+  }catch(error){
+    res.status(500).json({ok:false,error:"orchestrator_control_failed",message:error instanceof Error?error.message:"Unknown error"});
+  }
+});
 app.post("/v1/session/connect",...secure,async(_req,res)=>{
   try{await connect();res.status(202).json({ok:true,data:status()});}
   catch(e){res.status(500).json({ok:false,error:"connect_failed",message:e instanceof Error?e.message:"Unknown error"});}
