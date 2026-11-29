@@ -151,6 +151,11 @@ export class SessionMutationCoordinator {
     return execution;
   }
 
+  async readStatus() {
+    await this.ready;
+    return this.snapshot();
+  }
+
   snapshot() {
     return {
       paused: this.state.paused,
