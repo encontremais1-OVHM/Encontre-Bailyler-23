@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 
 type RpcClient = {
-  rpc(name: string, args: Record<string, unknown>): Promise<{ data: any; error: any }>;
+  rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data: any; error: any }>;
 };
 type Coordinator = {
   readStatus(): Promise<{ paused: boolean; circuit_state: string; [key: string]: unknown }>;
@@ -29,8 +29,6 @@ export class AccessOperationWorker {
   constructor(private readonly options: {
     db: RpcClient;
     coordinator: Coordinator;
-    supabaseUrl: string;
-    serviceRoleKey: string;
     port: number;
     leaseSeconds: number;
   }) {}
