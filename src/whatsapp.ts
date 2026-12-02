@@ -178,6 +178,7 @@ export async function disconnectPreservingCredentials(){
   if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
   const old=sock;
   sock=null;connectionState="disconnected";qr=null;pairingCode=null;registered=false;
+  communitySnapshotCache=null;communitySnapshotInFlight=null;communitySnapshotCooldownUntil=0;communitySnapshotCooldownMs=60_000;
   try{
     if(old)old.end(new Error("WhatsApp profile switched; saved credentials preserved"));
   }catch(error){
@@ -380,7 +381,7 @@ function isRateLimitError(error:unknown){const message=error instanceof Error?er
 async function cachedProfilePictureUrl(wa:any,jid:string):Promise<string|null>{const key=normalizeJid(jid);const cached=profilePictureCache.get(key);if(cached&&cached.expiresAt>Date.now())return cached.url;const pending=profilePictureInFlight.get(key);if(pending)return pending;const task=Promise.resolve().then(()=>wa.profilePictureUrl(jid,"image")).then((url:any)=>typeof url==="string"?url:null).catch(()=>null).then((url)=>{profilePictureCache.set(key,{url,expiresAt:Date.now()+10*60*1000});return url;}).finally(()=>profilePictureInFlight.delete(key));profilePictureInFlight.set(key,task);return task;}
 async function fetchCommunitySnapshot(wa:any,jid:string):Promise<CommunitySnapshot>{
   const now=Date.now();const cached=communitySnapshotCache?.socket===wa?communitySnapshotCache:null;
-  if(cached&&now-cached.fetchedAt<45_000)return cached.snapshot;
+  if(cached&&now-cached.fetchedAt<5*60_000)return cached.snapshot;
   if(communitySnapshotInFlight)return communitySnapshotInFlight;
   if(now<communitySnapshotCooldownUntil){if(cached)return cached.snapshot;throw new Error("rate-overlimit: WhatsApp is temporarily limiting participating-groups queries; retry after the cooldown");}
   const task=(async()=>{
