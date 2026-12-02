@@ -231,6 +231,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
       res.status(202).json({ok:true,data:{status:"invite_pending",phone:payload.phone,action:"add"},confirmation:"Invitation already sent; awaiting the real WhatsApp participant event or an explicit manual reconciliation."});
       return;
     }
+    const participantJid=payload.phone+"@s.whatsapp.net";
     try{
       await db.from("audit_logs").insert({
         member_id:operation.member_id,
