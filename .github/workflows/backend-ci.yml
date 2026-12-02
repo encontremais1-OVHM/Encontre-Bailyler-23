@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - fix/whatsapp-community-add-diagnostics-2026-11-12
+      - feat/multi-admin-whatsapp-session-queue-2026-12-02
       - fix/whatsapp-join-via-announcements-2026-11-14
   push:
     branches:
