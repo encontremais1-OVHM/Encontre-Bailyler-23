@@ -167,6 +167,25 @@ export async function logout(){
     await options?.onEvent("connection.close",{state:"disconnected",phone:old?.user?.id?.split(":")[0]??null,statusCode:null,error:null,reason:"manual_logout"});
   }
 }
+
+/**
+ * Switch the active administrator profile without remotely logging out or
+ * deleting its persisted credentials. This keeps the linked device available
+ * for later re-selection while only one Baileys socket is live at a time.
+ */
+export async function disconnectPreservingCredentials(){
+  sessionGeneration+=1;
+  if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
+  const old=sock;
+  sock=null;connectionState="disconnected";qr=null;pairingCode=null;registered=false;
+  try{
+    if(old)old.end(new Error("WhatsApp profile switched; saved credentials preserved"));
+  }catch(error){
+    logger.warn({error:error instanceof Error?error.message:"WhatsApp socket stop failed"},"Could not stop previous WhatsApp socket cleanly");
+  }finally{
+    await options?.onEvent("connection.close",{state:"disconnected",phone:old?.user?.id?.split(":")[0]??null,statusCode:null,error:null,reason:"profile_switch"});
+  }
+}
 export function socket(){return requireSocket();}
 type CommunityParticipant={id:string;admin?:string|null;phoneNumber?:string|null;lid?:string|null;isAdmin?:boolean;isSuperAdmin?:boolean};
 type CommunityMetadata={id:string;subject:string;isCommunity:boolean;addressingMode:string;participants:CommunityParticipant[];owner:string|null;ownerPn:string|null};
