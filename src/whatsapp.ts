@@ -17,6 +17,7 @@ let reconnectTimer:ReturnType<typeof setTimeout>|null=null;
 let registered=false;
 let lastError:string|null=null;
 let reconnectAttempt=0;
+let sessionGeneration=0;
 
 export function status(){
   return {state:connectionState,connected:connectionState==="open",phone:sock?.user?.id?.split(":")[0]??null,name:sock?.user?.name??null,registered,lastError};
@@ -29,6 +30,7 @@ export async function connect(next?:Options):Promise<void>{
   if(!options) throw new Error("WhatsApp connection options not configured");
   if(connecting||connectionState==="open") return;
   connecting=true; connectionState="connecting";lastError=null;
+  const generation=++sessionGeneration;
   try{
     await fs.mkdir(options.authDir,{recursive:true});
     let auth=await useMultiFileAuthState(options.authDir);
@@ -48,9 +50,19 @@ export async function connect(next?:Options):Promise<void>{
       printQRInTerminal:false,markOnlineOnConnect:false,syncFullHistory:false,
       generateHighQualityLinkPreview:false,
     });
+    if(generation!==sessionGeneration){
+      wa.end(new Error("WhatsApp session was reset while startup was in progress"));
+      return;
+    }
     sock=wa;
-    wa.ev.on("creds.update",async()=>{registered=state.creds.registered;await saveCreds();});
+    wa.ev.on("creds.update",async()=>{
+      if(sock!==wa||generation!==sessionGeneration)return;
+      registered=state.creds.registered;
+      await saveCreds();
+    });
     wa.ev.on("connection.update",u=>{
+      // Ignore delayed events from a socket that was replaced during recovery.
+      if(sock!==wa||generation!==sessionGeneration)return;
       if(u.qr){qr=u.qr;pairingCode=null;connectionState="qr";}
       if(u.connection==="connecting")connectionState="connecting";
       if(u.connection==="open"){
@@ -86,8 +98,12 @@ export async function connect(next?:Options):Promise<void>{
         }
       }
     });
-    wa.ev.on("group-participants.update",e=>void options?.onEvent("group.participants.update",e));
-    wa.ev.on("groups.update",e=>void options?.onEvent("groups.update",e));
+    wa.ev.on("group-participants.update",e=>{
+      if(sock===wa&&generation===sessionGeneration)void options?.onEvent("group.participants.update",e);
+    });
+    wa.ev.on("groups.update",e=>{
+      if(sock===wa&&generation===sessionGeneration)void options?.onEvent("groups.update",e);
+    });
   }catch(e){connectionState="disconnected";lastError=e instanceof Error?e.message:"WhatsApp startup failed";throw e;}
   finally{connecting=false;}
 }
@@ -116,16 +132,32 @@ export async function pairing(phone:string){
     throw error;
   }
 }
+async function clearWhatsAppCredentials(authDir:string){
+  await fs.mkdir(authDir,{recursive:true});
+  // The coordinator state shares AUTH_DIR for persistence. Never erase it when
+  // clearing Baileys credentials; keep the cached protocol version as well.
+  const preserve=new Set(["access-orchestrator.json","wa-version.json"]);
+  const entries=await fs.readdir(authDir,{withFileTypes:true});
+  for(const entry of entries){
+    if(preserve.has(entry.name))continue;
+    await fs.rm(path.join(authDir,entry.name),{recursive:true,force:true});
+  }
+}
+
 export async function logout(){
+  // Invalidate every callback from the old socket before touching its files.
+  sessionGeneration+=1;
   if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
-  const old=sock;sock=null;connectionState="logged_out";qr=null;pairingCode=null;registered=false;
+  const old=sock;
+  sock=null;connectionState="logged_out";qr=null;pairingCode=null;registered=false;
   try{
     if(old)await old.logout();
   }catch(error){
-    // A closed/rejected socket must never prevent local credential cleanup.
+    // A 401/403 from WhatsApp means remote logout is impossible, not that local
+    // credential cleanup should fail. The admin must still be able to re-pair.
     logger.warn({error:error instanceof Error?error.message:"WhatsApp logout failed"},"WhatsApp socket logout failed; clearing persisted credentials anyway");
   }finally{
-    if(options)await fs.rm(options.authDir,{recursive:true,force:true});
+    if(options)await clearWhatsAppCredentials(options.authDir);
   }
 }
 export function socket(){return requireSocket();}

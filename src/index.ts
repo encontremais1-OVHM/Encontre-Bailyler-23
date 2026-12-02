@@ -35,6 +35,7 @@ const mutationCoordinator=new SessionMutationCoordinator({
   maxQueueSize:env.WHATSAPP_MUTATION_QUEUE_MAX,
 });
 const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.run(label,task);
+const runSessionRecovery=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runRecovery(label,task);
 const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
 const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
 function auth(req:Request,res:Response,next:NextFunction){
@@ -288,8 +289,13 @@ app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
   }
 });
 app.post("/v1/session/connect",...secure,async(_req,res)=>{
-  try{await runSessionMutation("session.connect",()=>connect());res.status(202).json({ok:true,data:status()});}
-  catch(e){res.status(500).json({ok:false,error:"connect_failed",message:e instanceof Error?e.message:"Unknown error"});}
+  try{
+    // A rejected (401/403) stored session must be recoverable even if normal
+    // access mutations are paused or the rate-limit circuit is open.
+    const run=status().state==="logged_out"?runSessionRecovery:runSessionMutation;
+    await run("session.connect",()=>connect());
+    res.status(202).json({ok:true,data:status()});
+  }catch(e){res.status(500).json({ok:false,error:"connect_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/session/qr",...secure,async(_req,res)=>{
   const qr=currentQr();if(!qr){res.status(404).json({ok:false,error:"qr_not_available",data:status()});return;}
@@ -302,8 +308,12 @@ app.post("/v1/session/pairing-code",...secure,async(req,res)=>{
   catch(e){res.status(409).json({ok:false,error:"pairing_code_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.post("/v1/session/logout",...secure,async(_req,res)=>{
-  try{await runSessionMutation("session.logout",()=>logout());res.json({ok:true,data:status()});}
-  catch(e){res.status(500).json({ok:false,error:"logout_failed",message:e instanceof Error?e.message:"Unknown error"});}
+  try{
+    // Logout is the emergency escape hatch: it must work even when the
+    // coordinator is paused/open, while remaining serialized with other writes.
+    await runSessionRecovery("session.logout",()=>logout());
+    res.json({ok:true,data:status()});
+  }catch(e){res.status(500).json({ok:false,error:"logout_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/community/diagnostics",...secure,async(_req,res)=>{
   try{res.json({ok:true,data:await inspectCommunityDiscovery(env.COMMUNITY_JID)});}
