@@ -20,7 +20,7 @@ let reconnectAttempt=0;
 let sessionGeneration=0;
 
 export function status(){
-  return {state:connectionState,connected:connectionState==="open",phone:sock?.user?.id?.split(":")[0]??null,name:sock?.user?.name??null,registered,lastError};
+  return {state:connectionState,connected:connectionState==="open",qrAvailable:Boolean(qr),pairingCodeAvailable:Boolean(pairingCode),phone:sock?.user?.id?.split(":")[0]??null,name:sock?.user?.name??null,registered,lastError};
 }
 export const currentQr=()=>qr;
 export const currentPairingCode=()=>pairingCode;
@@ -165,6 +165,26 @@ export async function logout(){
   }finally{
     if(options)await clearWhatsAppCredentials(options.authDir);
     await options?.onEvent("connection.close",{state:"disconnected",phone:old?.user?.id?.split(":")[0]??null,statusCode:null,error:null,reason:"manual_logout"});
+  }
+}
+
+/**
+ * Switch the active administrator profile without remotely logging out or
+ * deleting its persisted credentials. This keeps the linked device available
+ * for later re-selection while only one Baileys socket is live at a time.
+ */
+export async function disconnectPreservingCredentials(){
+  sessionGeneration+=1;
+  if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
+  const old=sock;
+  sock=null;connectionState="disconnected";qr=null;pairingCode=null;registered=false;
+  communitySnapshotCache=null;communitySnapshotInFlight=null;communitySnapshotCooldownUntil=0;communitySnapshotCooldownMs=60_000;
+  try{
+    if(old)old.end(new Error("WhatsApp profile switched; saved credentials preserved"));
+  }catch(error){
+    logger.warn({error:error instanceof Error?error.message:"WhatsApp socket stop failed"},"Could not stop previous WhatsApp socket cleanly");
+  }finally{
+    await options?.onEvent("connection.close",{state:"disconnected",phone:old?.user?.id?.split(":")[0]??null,statusCode:null,error:null,reason:"profile_switch"});
   }
 }
 export function socket(){return requireSocket();}
@@ -361,7 +381,7 @@ function isRateLimitError(error:unknown){const message=error instanceof Error?er
 async function cachedProfilePictureUrl(wa:any,jid:string):Promise<string|null>{const key=normalizeJid(jid);const cached=profilePictureCache.get(key);if(cached&&cached.expiresAt>Date.now())return cached.url;const pending=profilePictureInFlight.get(key);if(pending)return pending;const task=Promise.resolve().then(()=>wa.profilePictureUrl(jid,"image")).then((url:any)=>typeof url==="string"?url:null).catch(()=>null).then((url)=>{profilePictureCache.set(key,{url,expiresAt:Date.now()+10*60*1000});return url;}).finally(()=>profilePictureInFlight.delete(key));profilePictureInFlight.set(key,task);return task;}
 async function fetchCommunitySnapshot(wa:any,jid:string):Promise<CommunitySnapshot>{
   const now=Date.now();const cached=communitySnapshotCache?.socket===wa?communitySnapshotCache:null;
-  if(cached&&now-cached.fetchedAt<45_000)return cached.snapshot;
+  if(cached&&now-cached.fetchedAt<5*60_000)return cached.snapshot;
   if(communitySnapshotInFlight)return communitySnapshotInFlight;
   if(now<communitySnapshotCooldownUntil){if(cached)return cached.snapshot;throw new Error("rate-overlimit: WhatsApp is temporarily limiting participating-groups queries; retry after the cooldown");}
   const task=(async()=>{

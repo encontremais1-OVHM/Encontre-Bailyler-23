@@ -2,6 +2,7 @@ import { createHmac, randomUUID } from "node:crypto";
 
 type RpcClient = {
   rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data: any; error: any }>;
+  from?: (table: string) => any;
 };
 type Coordinator = {
   readStatus(): Promise<{ paused: boolean; circuit_state: string; [key: string]: unknown }>;
@@ -45,7 +46,7 @@ export class AccessOperationWorker {
     return data;
   }
 
-  private async finish(op: ClaimedOperation, outcome: "dispatched" | "retry" | "permanent_failure", error: string | null, retrySeconds: number | null, externalOperationId: string | null = null) {
+  private async finish(op: ClaimedOperation, outcome: "awaiting_confirmation" | "retry" | "permanent_failure", error: string | null, retrySeconds: number | null, externalOperationId: string | null = null) {
     const { error: finishError } = await this.options.db.rpc("finish_whatsapp_access_operation", {
       p_operation_id: op.id,
       p_worker_id: this.workerId,
@@ -70,6 +71,24 @@ export class AccessOperationWorker {
       if (control.paused || control.circuit_state === "open") {
         this.lastError = control.paused ? "worker_paused_by_superadmin" : "whatsapp_circuit_breaker_open";
         return;
+      }
+
+      // Supabase-only preflight: do not claim jobs until an administrator
+      // session is selected, connected and explicitly verified.
+      if (this.options.db.from) {
+        const { data: connection, error: connectionError } = await this.options.db
+          .from("whatsapp_connections")
+          .select("id")
+          .eq("is_selected", true)
+          .eq("connection_status", "connected")
+          .eq("is_admin_verified", true)
+          .limit(1)
+          .maybeSingle();
+        if (connectionError) throw connectionError;
+        if (!connection) {
+          this.lastError = "whatsapp_admin_session_not_ready";
+          return;
+        }
       }
 
       const { data, error } = await this.options.db.rpc("claim_whatsapp_access_operation", {
@@ -112,9 +131,12 @@ export class AccessOperationWorker {
         await this.options.coordinator.openCircuit(responseMessage || "WhatsApp rate limit (HTTP " + response.status + ")");
         await this.finish(op, "retry", responseMessage || "WhatsApp rate limit; circuit breaker opened.", 21_600);
       } else if (response.ok) {
+        // A successful HTTP response means the mutation was submitted, not that
+        // WhatsApp membership has been confirmed. Park it until the signed
+        // participant event arrives; never re-send or poll the participant list.
         const invitePending = responseBody?.data?.status === "invite_pending" || responseBody?.data?.status === "invite_sent";
-        const delay = invitePending ? 86_400 : this.retrySeconds(op.attempts);
-        await this.finish(op, "dispatched", invitePending ? "Convite enviado; aguarda aceitação e confirmação real." : "Pedido enviado; aguarda confirmação real do WhatsApp.", delay, responseBody?.data?.messageId || null);
+        const externalOperationId = invitePending ? "invite-sent:" + new Date().toISOString() : responseBody?.data?.messageId || null;
+        await this.finish(op, "awaiting_confirmation", invitePending ? "Pedido de convite enviado; aguarda confirmação real do WhatsApp." : "Pedido enviado; aguarda evento real de entrada do WhatsApp.", null, externalOperationId);
         this.processed += 1;
         this.lastError = null;
       } else if (response.status === 408 || response.status === 425 || response.status >= 500) {

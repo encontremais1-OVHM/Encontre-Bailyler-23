@@ -1,9 +1,9 @@
 name: CI
 on:
   push:
-    branches: [main, fix/whatsapp-community-add-diagnostics-2026-11-12]
+    branches: [main, fix/whatsapp-community-add-diagnostics-2026-11-12, feat/multi-admin-whatsapp-session-queue-2026-12-02]
   pull_request:
-    branches: [main]
+    branches: [main, fix/whatsapp-community-add-diagnostics-2026-11-12]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,5 +14,6 @@ jobs:
           node-version: 22
       - run: npm install
       - run: npm audit --omit=dev --audit-level=high
-      - run: npm test\n      - run: npm run typecheck
+      - run: npm test
+      - run: npm run typecheck
       - run: npm run build

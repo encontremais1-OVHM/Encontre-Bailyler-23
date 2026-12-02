@@ -6,7 +6,7 @@ import helmet from "helmet";
 import QRCode from "qrcode";
 import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
-import {connect,status,currentQr,currentPairingCode,pairing,logout,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber,isParticipantInGroup} from "./whatsapp.js";
+import {connect,status,currentQr,currentPairingCode,pairing,logout,disconnectPreservingCredentials,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber} from "./whatsapp.js";
 import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
 import {AccessOperationWorker} from "./access-operation-worker.js";
 import {AccessOperationScheduler} from "./access-operation-scheduler.js";
@@ -39,6 +39,107 @@ const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordina
 const runSessionRecovery=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runRecovery(label,task);
 const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
 const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
+
+// One active Baileys socket at a time, with independent persisted auth folders
+// for every administrator profile. Switching profiles never deletes credentials.
+let activeConnectionId:string|null=null;
+let activeCommunityJid:string|null=null;
+
+async function loadWhatsAppConnection(id:string){
+  const {data,error}=await db.from("whatsapp_connections")
+    .select("id,community_id,name,provider,connection_status,session_reference,phone_e164,is_selected,is_admin_verified")
+    .eq("id",id).maybeSingle();
+  if(error)throw error;
+  if(!data)throw new Error("WhatsApp connection profile not found");
+  if(data.provider!=="baileys")throw new Error("Unsupported WhatsApp connection provider");
+  return data;
+}
+async function loadConnectionCommunityJid(communityId:string){
+  const {data,error}=await db.from("whatsapp_groups")
+    .select("id,external_group_id,community_id")
+    .eq("community_id",communityId).eq("group_type","community")
+    .eq("is_active",true).eq("sync_status","synced").maybeSingle();
+  if(error)throw error;
+  if(!data?.external_group_id)throw new Error("No active synchronized WhatsApp Community is configured for this connection");
+  return String(data.external_group_id);
+}
+async function connectionAuthDir(connection:any){
+  let reference=String(connection.session_reference||"");
+  if(!reference){
+    reference=crypto.randomUUID();
+    const {error}=await db.from("whatsapp_connections").update({session_reference:reference,updated_at:new Date().toISOString()}).eq("id",connection.id);
+    if(error)throw error;
+  }
+  if(reference==="legacy-root")return path.resolve(env.AUTH_DIR);
+  if(!/^[0-9a-f-]{36}$/i.test(reference))throw new Error("Invalid WhatsApp session reference");
+  return path.resolve(env.AUTH_DIR,"sessions",reference);
+}
+function connectionOptions(connectionId:string,authDir:string){
+  return {
+    authDir,
+    onEvent:async(type:string,payload:any)=>{
+      if(type==="connection.open"||type==="connection.close"){
+        try{await persistWhatsAppConnectionState(connectionId,type,payload);}
+        catch(error){console.error("WhatsApp connection state persistence failed",error);}
+      }
+      if(type==="group.participants.update"){
+        try{await forwardParticipantEvents(payload);}
+        catch(error){console.error("Supabase participant event forwarding failed",error);}
+      }
+    },
+  };
+}
+async function persistWhatsAppConnectionState(connectionId:string,type:string,payload:any){
+  const now=new Date().toISOString();
+  const connected=type==="connection.open";
+  const statusCode=Number(payload?.statusCode??0);
+  const state=connected?"connected":payload?.state==="logged_out"||statusCode===401||statusCode===403?"error":"disconnected";
+  const patch:any=connected
+    ? {connection_status:"connected",phone_e164:String(payload?.phone||"").replace(/\\D/g,"")||null,last_connected_at:now,last_error:null,is_admin_verified:false,admin_verified_at:null,updated_at:now}
+    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,is_admin_verified:false,admin_verified_at:null,updated_at:now};
+  const {error}=await db.from("whatsapp_connections").update(patch).eq("id",connectionId);
+  if(error)throw error;
+  console.info("WhatsApp connection state persisted",{connectionId,state,reason:payload?.reason||null,statusCode:statusCode||null});
+}
+async function activateConnectionProfile(connectionId:string){
+  if(!env.WHATSAPP_CONNECTION_ENABLED)throw new Error("WhatsApp connection is disabled by WHATSAPP_CONNECTION_ENABLED");
+  const connection=await loadWhatsAppConnection(connectionId);
+  const communityJid=await loadConnectionCommunityJid(connection.community_id);
+  if(activeConnectionId!==connectionId&&status().state!=="disconnected"){
+    await disconnectPreservingCredentials();
+  }
+  const authDir=await connectionAuthDir(connection);
+  const now=new Date().toISOString();
+  const {error:clearError}=await db.from("whatsapp_connections")
+    .update({is_selected:false,updated_at:now}).eq("is_selected",true);
+  if(clearError)throw clearError;
+  const {error:selectError}=await db.from("whatsapp_connections")
+    .update({is_selected:true,connection_status:"connecting",is_admin_verified:false,admin_verified_at:null,last_error:null,updated_at:now})
+    .eq("id",connectionId);
+  if(selectError)throw selectError;
+  const {error:groupsError}=await db.from("whatsapp_groups")
+    .update({whatsapp_connection_id:connectionId,updated_at:now})
+    .eq("community_id",connection.community_id).eq("is_active",true);
+  if(groupsError)throw groupsError;
+  activeConnectionId=connectionId;
+  activeCommunityJid=communityJid;
+  await connect(connectionOptions(connectionId,authDir));
+  return status();
+}
+async function restoreSelectedConnection(){
+  const {data,error}=await db.from("whatsapp_connections")
+    .select("id,community_id,connection_status")
+    .eq("is_selected",true).maybeSingle();
+  if(error)throw error;
+  if(!data||data.connection_status==="error")return;
+  const communityJid=await loadConnectionCommunityJid(data.community_id);
+  const connection=await loadWhatsAppConnection(data.id);
+  const authDir=await connectionAuthDir(connection);
+  activeConnectionId=data.id;
+  activeCommunityJid=communityJid;
+  await connect(connectionOptions(data.id,authDir));
+}
+
 function auth(req:Request,res:Response,next:NextFunction){
   const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
@@ -89,7 +190,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
       return;
     }
     const [groupResult,memberResult,membershipResult]=await Promise.all([
-      db.from("whatsapp_groups").select("id,external_group_id,group_type,is_active,sync_status")
+      db.from("whatsapp_groups").select("id,external_group_id,group_type,is_active,sync_status,community_id,whatsapp_connection_id")
         .eq("id",operation.whatsapp_group_id).maybeSingle(),
       db.from("members").select("id,phone_e164,phone").eq("id",operation.member_id).maybeSingle(),
       db.from("group_memberships").select("id,status")
@@ -101,6 +202,18 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
     const group=groupResult.data;
     const member=memberResult.data;
     const membership=membershipResult.data;
+    if(!group?.whatsapp_connection_id||group.whatsapp_connection_id!==activeConnectionId){
+      res.status(503).json({ok:false,error:"whatsapp_admin_connection_not_selected",message:"Selecione e ligue uma conta administradora para esta Comunidade."});
+      return;
+    }
+    const {data:connection,error:connectionError}=await db.from("whatsapp_connections")
+      .select("connection_status,is_selected,is_admin_verified")
+      .eq("id",group.whatsapp_connection_id).maybeSingle();
+    if(connectionError)throw connectionError;
+    if(!connection||connection.connection_status!=="connected"||connection.is_selected!==true||connection.is_admin_verified!==true||!status().connected){
+      res.status(503).json({ok:false,error:"whatsapp_admin_connection_not_ready",message:"A conta administradora ainda não está ligada e validada. A operação ficará na fila sem consultar o WhatsApp."});
+      return;
+    }
     const storedPhone=String(member?.phone_e164||member?.phone||"").replace(/\D/g,"");
     if(!group||group.external_group_id!==payload.group_id||group.group_type!==payload.group_type||!group.is_active||
        !member||storedPhone!==payload.phone||!membership||!["pending_invitation","invited","joined"].includes(membership.status)){
@@ -111,23 +224,14 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
       res.status(200).json({ok:true,data:{status:"already_member",phone:payload.phone,action:"add"}});
       return;
     }
-    const participantJid=payload.phone+"@s.whatsapp.net";
-    // An invite was already sent for this operation: never spam the person.
-    // Only check whether they have joined in the meantime (missed event).
+    // An invitation is a one-shot action. Never poll WhatsApp participants to
+    // discover whether it was accepted and never resend it automatically.
     const inviteMarker=String((operation as any).external_operation_id||"");
     if(inviteMarker.startsWith("invite-sent:")){
-      const sentAt=Date.parse(inviteMarker.slice("invite-sent:".length));
-      const present=await isParticipantInGroup(group.external_group_id,payload.phone).catch(()=>null);
-      if(present){
-        await forwardParticipantEvents({action:"add",id:group.external_group_id,participants:[participantJid]});
-        res.status(200).json({ok:true,data:{status:"already_member",phone:payload.phone,action:"add"},confirmation:"Participant joined through the invite; membership verified."});
-        return;
-      }
-      if(Number.isFinite(sentAt)&&Date.now()-sentAt<24*3600*1000){
-        res.status(202).json({ok:true,data:{status:"invite_pending",phone:payload.phone,action:"add"},confirmation:"Invite already sent; waiting for the participant to accept it."});
-        return;
-      }
+      res.status(202).json({ok:true,data:{status:"invite_pending",phone:payload.phone,action:"add"},confirmation:"Invitation already sent; awaiting the real WhatsApp participant event or an explicit manual reconciliation."});
+      return;
     }
+    const participantJid=payload.phone+"@s.whatsapp.net";
     try{
       await db.from("audit_logs").insert({
         member_id:operation.member_id,
@@ -137,7 +241,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
         new_values:{operation_type:"add",attempt:Number(operation.attempts||0),group_id:group.id,group_type:group.group_type,executor:"railway_session_coordinator"},
       });
     }catch(auditError){console.warn("Could not write WhatsApp access attempt audit log",auditError);}
-    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID));
+    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",String(activeCommunityJid||env.COMMUNITY_JID)));
     if(result.status==="already_member"||result.status==="added_verified"){
       // Membership was verified against fresh WhatsApp metadata. Confirm the
       // Community first, then the announcements group (a linked subgroup).
@@ -214,7 +318,7 @@ app.post("/internal/whatsapp/participants/remove",async(req,res)=>{
       new_values:{operation_type:"remove",attempt:Number(operation.attempts||0),group_id:group.id,executor:"railway_access_worker"},
     });
     if(removalAudit.error)console.warn("Could not write WhatsApp removal attempt audit log",removalAudit.error);
-    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",env.COMMUNITY_JID));
+    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",String(activeCommunityJid||env.COMMUNITY_JID)));
     if(result.status==="not_member"){
       await forwardParticipantEvents({action:"remove",id:group.external_group_id,participants:[payload.phone+"@s.whatsapp.net"]});
       res.status(200).json({ok:true,data:result,confirmation:"Absence verified against WhatsApp participant metadata and reconciled."});return;
@@ -269,41 +373,8 @@ async function forwardParticipantEvents(payload:any){
     if(!response.ok)console.error("Supabase participant event rejected",response.status,(await response.text()).slice(0,300));
   }
 }
-async function persistWhatsAppConnectionState(type:string,payload:any){
-  const {data:rootGroup,error:groupError}=await db.from("whatsapp_groups")
-    .select("community_id")
-    .eq("external_group_id",env.COMMUNITY_JID)
-    .eq("group_type","community")
-    .eq("is_active",true)
-    .maybeSingle();
-  if(groupError)throw groupError;
-  if(!rootGroup?.community_id){
-    console.warn("WhatsApp connection state not persisted: active root community mapping not found");
-    return;
-  }
-  const now=new Date().toISOString();
-  const connected=type==="connection.open";
-  const state=connected?"connected":payload?.state==="logged_out"?"error":"disconnected";
-  const patch=connected
-    ? {connection_status:"connected",last_connected_at:now,last_error:null,updated_at:now}
-    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,updated_at:now};
-  const {error}=await db.from("whatsapp_connections")
-    .update(patch)
-    .eq("community_id",rootGroup.community_id)
-    .eq("provider","baileys");
-  if(error)throw error;
-  console.info("WhatsApp connection state persisted",{state,reason:payload?.reason||null,statusCode:payload?.statusCode??null});
-}
-
 if(env.WHATSAPP_CONNECTION_ENABLED){
-void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
-  if(type==="connection.open"||type==="connection.close"){
-    try{await persistWhatsAppConnectionState(type,payload);}catch(e){console.error("WhatsApp connection state persistence failed",e);}
-  }
-  if(type==="group.participants.update"){
-    try{await forwardParticipantEvents(payload);}catch(e){console.error("Supabase participant event forwarding failed",e);}
-  }
-}}).catch(e=>console.error("WhatsApp startup failed",e));
+  void restoreSelectedConnection().catch(error=>console.error("Selected WhatsApp administrator session restore failed",error));
 }else{
   console.warn("WhatsApp connection disabled by WHATSAPP_CONNECTION_ENABLED=false; no Baileys socket will be opened.");
 }
@@ -322,16 +393,74 @@ app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
     res.status(500).json({ok:false,error:"orchestrator_control_failed",message:error instanceof Error?error.message:"Unknown error"});
   }
 });
-app.post("/v1/session/connect",...secure,async(_req,res)=>{
-  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused",message:"A ligação WhatsApp está suspensa por segurança. Aguarde a revisão da conta e a autorização do Superadmin."});return;}
+app.get("/v1/connections",...secure,async(_req,res)=>{
   try{
-    // A rejected (401/403) stored session must be recoverable even if normal
-    // access mutations are paused or the rate-limit circuit is open.
-    const run=status().state==="logged_out"?runSessionRecovery:runSessionMutation;
-    await run("session.connect",()=>connect());
-    res.status(202).json({ok:true,data:status()});
-  }catch(e){res.status(500).json({ok:false,error:"connect_failed",message:e instanceof Error?e.message:"Unknown error"});}
+    const {data,error}=await db.from("whatsapp_connections")
+      .select("id,community_id,name,provider,connection_status,phone_e164,is_selected,is_admin_verified,admin_verified_at,last_connected_at,last_disconnected_at,last_error,created_at,updated_at")
+      .order("created_at",{ascending:true});
+    if(error)throw error;
+    res.json({ok:true,data:{connections:data||[],activeConnectionId}});
+  }catch(error){res.status(500).json({ok:false,error:"connection_profiles_unavailable",message:error instanceof Error?error.message:"Unknown error"});}
 });
+app.post("/v1/connections/:id/connect",...secure,async(req,res)=>{
+  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused",message:"Ative WHATSAPP_CONNECTION_ENABLED depois da revisão de segurança."});return;}
+  const id=String(req.params.id||"");
+  if(!z.string().uuid().safeParse(id).success){res.status(400).json({ok:false,error:"invalid_connection_id"});return;}
+  try{
+    const data=await runSessionRecovery("session.profile.connect:"+id,()=>activateConnectionProfile(id));
+    res.status(202).json({ok:true,data:{...data,connectionId:id}});
+  }catch(error){res.status(409).json({ok:false,error:"connection_profile_connect_failed",message:error instanceof Error?error.message:"Unknown error"});}
+});
+app.get("/v1/connections/:id/qr",...secure,async(req,res)=>{
+  if(String(req.params.id)!==activeConnectionId){res.status(409).json({ok:false,error:"connection_profile_not_active"});return;}
+  const qr=currentQr();
+  if(!qr){res.status(404).json({ok:false,error:"qr_not_available",data:status()});return;}
+  res.json({ok:true,data:{qr,qrDataUrl:await QRCode.toDataURL(qr),expiresInSeconds:60}});
+});
+app.post("/v1/connections/:id/pairing-code",...secure,async(req,res)=>{
+  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused"});return;}
+  if(String(req.params.id)!==activeConnectionId){res.status(409).json({ok:false,error:"connection_profile_not_active"});return;}
+  const parsed=z.object({phoneNumber:z.string().regex(/^\\+?[1-9]\\d{7,14}$/)}).safeParse(req.body);
+  if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
+  try{res.json({ok:true,data:{pairingCode:await runSessionRecovery("session.profile.pairing-code",()=>pairing(parsed.data.phoneNumber.replace(/\\D/g,"")))}});}
+  catch(error){res.status(409).json({ok:false,error:"pairing_code_failed",message:error instanceof Error?error.message:"Unknown error"});}
+});
+app.post("/v1/connections/:id/disconnect",...secure,async(req,res)=>{
+  const id=String(req.params.id||"");
+  if(id!==activeConnectionId){res.status(409).json({ok:false,error:"connection_profile_not_active"});return;}
+  try{
+    await runSessionRecovery("session.profile.disconnect:"+id,()=>disconnectPreservingCredentials());
+    const now=new Date().toISOString();
+    const {error}=await db.from("whatsapp_connections").update({connection_status:"disconnected",is_selected:false,is_admin_verified:false,admin_verified_at:null,last_disconnected_at:now,last_error:null,updated_at:now}).eq("id",id);
+    if(error)throw error;
+    activeConnectionId=null;activeCommunityJid=null;
+    res.json({ok:true,data:{state:"disconnected",credentialsPreserved:true}});
+  }catch(error){res.status(500).json({ok:false,error:"connection_profile_disconnect_failed",message:error instanceof Error?error.message:"Unknown error"});}
+});
+app.post("/v1/connections/:id/verify-admin",...secure,async(req,res)=>{
+  const id=String(req.params.id||"");
+  if(id!==activeConnectionId||!status().connected){res.status(409).json({ok:false,error:"connection_profile_not_connected"});return;}
+  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused"});return;}
+  try{
+    const result=await runSessionMutation("session.profile.verify-admin:"+id,async()=>{
+      const community=await getCommunity(String(activeCommunityJid||env.COMMUNITY_JID));
+      const isOwner=await isSelfOwner(community.owner,community.ownerPn);
+      const isAdmin=await isSelfAdmin(community.participants,community.owner,community.ownerPn);
+      const verified=isOwner||isAdmin===true;
+      const now=new Date().toISOString();
+      const {error}=await db.from("whatsapp_connections").update({
+        is_admin_verified:verified,admin_verified_at:now,
+        last_error:verified?null:"A conta conectada não foi confirmada como administradora da Comunidade.",
+        updated_at:now,
+      }).eq("id",id);
+      if(error)throw error;
+      return {isAdmin:verified,isOwner,accountRole:isOwner?"owner":verified?"admin":"member",communityName:community.subject};
+    });
+    if(!result.isAdmin){res.status(403).json({ok:false,error:"whatsapp_account_not_admin",message:"Este número não foi confirmado como administrador da Comunidade. A fila de adição permanecerá parada."});return;}
+    res.json({ok:true,data:result});
+  }catch(error){res.status(502).json({ok:false,error:"whatsapp_admin_verification_failed",message:error instanceof Error?error.message:"Unknown error"});}
+});
+
 app.get("/v1/session/qr",...secure,async(_req,res)=>{
   const qr=currentQr();if(!qr){res.status(404).json({ok:false,error:"qr_not_available",data:status()});return;}
   res.json({ok:true,data:{qr,qrDataUrl:await QRCode.toDataURL(qr),expiresInSeconds:60}});
@@ -352,12 +481,12 @@ app.post("/v1/session/logout",...secure,async(_req,res)=>{
   }catch(e){res.status(500).json({ok:false,error:"logout_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/community/diagnostics",...secure,async(_req,res)=>{
-  try{res.json({ok:true,data:await inspectCommunityDiscovery(env.COMMUNITY_JID)});}
+  try{res.json({ok:true,data:await inspectCommunityDiscovery(String(activeCommunityJid||env.COMMUNITY_JID))});}
   catch(e){res.status(502).json({ok:false,error:"community_diagnostics_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/community",...secure,async(_req,res)=>{
   try{
-    const c=await getCommunity(env.COMMUNITY_JID);
+    const c=await getCommunity(String(activeCommunityJid||env.COMMUNITY_JID));
     const isOwner=await isSelfOwner(c.owner,c.ownerPn);
     const isAdmin=await isSelfAdmin(c.participants,c.owner,c.ownerPn);
     if(isAdmin===null)throw new Error("Community permissions could not be verified because the connected account PN/LID identity could not be matched to the WhatsApp participant list or owner metadata");
@@ -368,11 +497,11 @@ app.get("/v1/community",...secure,async(_req,res)=>{
   }
 });
 app.get("/v1/communities",...secure,async(_req,res)=>{
-  try{res.json({ok:true,data:{communities:await listCommunities(env.COMMUNITY_JID)}});}
+  try{res.json({ok:true,data:{communities:await listCommunities(String(activeCommunityJid||env.COMMUNITY_JID))}});}
   catch(e){res.status(502).json({ok:false,error:"communities_unavailable",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/groups/:jid/participants",...secure,async(req,res)=>{
-  try{res.json({ok:true,data:{participants:await groupParticipants(String(req.params.jid),env.COMMUNITY_JID)}});}
+  try{res.json({ok:true,data:{participants:await groupParticipants(String(req.params.jid),String(activeCommunityJid||env.COMMUNITY_JID))}});}
   catch(e){res.status(502).json({ok:false,error:"participants_unavailable",message:e instanceof Error?e.message:"Unknown error"});}
 });
 for(const action of ["add","remove"] as const){
@@ -380,7 +509,7 @@ for(const action of ["add","remove"] as const){
     const parsed=participantBody.safeParse(req.body);
     if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
     try{
-      const result=await runSessionMutation("group."+action+":"+String(req.params.jid),()=>groupParticipantAction(String(req.params.jid),parsed.data.phoneNumber,action,env.COMMUNITY_JID));
+      const result=await runSessionMutation("group."+action+":"+String(req.params.jid),()=>groupParticipantAction(String(req.params.jid),parsed.data.phoneNumber,action,String(activeCommunityJid||env.COMMUNITY_JID)));
       res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de alteração de participação. Aguarde o evento real do WhatsApp ou reconcilie a lista de participantes."});
     }catch(e){res.status(502).json({ok:false,error:"group_participant_operation_failed",message:e instanceof Error?e.message:"Unknown error"});}
   });
@@ -402,12 +531,12 @@ app.post("/v1/messages/send",...secure,async(req,res)=>{
 const participantBody=z.object({phoneNumber:z.string().regex(/^\+?[1-9]\d{7,14}$/)});
 app.post("/v1/community/participants/add",...secure,async(req,res)=>{
   const parsed=participantBody.safeParse(req.body);if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
-  try{const result=await runSessionMutation("community.add:"+parsed.data.phoneNumber,()=>participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"add"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de adesão. Aguarde group.participants.update e reconcilie o membro no Supabase."});}
+  try{const result=await runSessionMutation("community.add:"+parsed.data.phoneNumber,()=>participantAction(String(activeCommunityJid||env.COMMUNITY_JID),parsed.data.phoneNumber,"add"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de adesão. Aguarde group.participants.update e reconcilie o membro no Supabase."});}
   catch(e){res.status(502).json({ok:false,error:"community_add_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.post("/v1/community/participants/remove",...secure,async(req,res)=>{
   const parsed=participantBody.safeParse(req.body);if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
-  try{const result=await runSessionMutation("community.remove:"+parsed.data.phoneNumber,()=>participantAction(env.COMMUNITY_JID,parsed.data.phoneNumber,"remove"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de remoção. Aguarde group.participants.update e reconcilie o estado."});}
+  try{const result=await runSessionMutation("community.remove:"+parsed.data.phoneNumber,()=>participantAction(String(activeCommunityJid||env.COMMUNITY_JID),parsed.data.phoneNumber,"remove"));res.status(result.status==="request_submitted"?202:200).json({ok:true,data:result,confirmation:"A resposta da operação não é prova de remoção. Aguarde group.participants.update e reconcilie o estado."});}
   catch(e){res.status(502).json({ok:false,error:"community_remove_failed",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{console.error("Unhandled API error",err);res.status(500).json({ok:false,error:"internal_error"});});
