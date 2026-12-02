@@ -6,7 +6,7 @@ import helmet from "helmet";
 import QRCode from "qrcode";
 import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
-import {connect,status,currentQr,currentPairingCode,pairing,logout,disconnectPreservingCredentials,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber} from "./whatsapp.js";
+import {connect,status,currentQr,currentPairingCode,pairing,logout,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber,isParticipantInGroup} from "./whatsapp.js";
 import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
 import {AccessOperationWorker} from "./access-operation-worker.js";
 import {AccessOperationScheduler} from "./access-operation-scheduler.js";
@@ -39,58 +39,271 @@ const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordina
 const runSessionRecovery=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runRecovery(label,task);
 const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
 const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
-
-// One active Baileys socket at a time, with independent persisted auth folders
-// for every administrator profile. Switching profiles never deletes credentials.
-let activeConnectionId:string|null=null;
-let activeCommunityJid:string|null=null;
-
-async function loadWhatsAppConnection(id:string){
-  const {data,error}=await db.from("whatsapp_connections")
-    .select("id,community_id,name,provider,connection_status,session_reference,phone_e164,is_selected,is_admin_verified")
-    .eq("id",id).maybeSingle();
-  if(error)throw error;
-  if(!data)throw new Error("WhatsApp connection profile not found");
-  if(data.provider!=="baileys")throw new Error("Unsupported WhatsApp connection provider");
-  return data;
+function auth(req:Request,res:Response,next:NextFunction){
+  const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
+  if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
 }
-async function loadConnectionCommunityJid(communityId:string){
-  const {data,error}=await db.from("whatsapp_groups")
-    .select("id,external_group_id,community_id")
-    .eq("community_id",communityId).eq("group_type","community")
-    .eq("is_active",true).eq("sync_status","synced").maybeSingle();
-  if(error)throw error;
-  if(!data?.external_group_id)throw new Error("No active synchronized WhatsApp Community is configured for this connection");
-  return String(data.external_group_id);
+const secure=[auth];
+let webhookSecretPromise:Promise<string>|null=null;
+async function webhookSecret(){
+  if(!webhookSecretPromise)webhookSecretPromise=(async()=>{
+    const {data,error}=await db.rpc("get_whatsapp_webhook_secret");
+    if(error||typeof data!=="string"||data.length<32)throw new Error("Supabase WhatsApp webhook secret is unavailable");
+    return data;
+  })();
+  return webhookSecretPromise;
 }
-async function connectionAuthDir(connection:any){
-  let reference=String(connection.session_reference||"");
-  if(!reference){
-    reference=crypto.randomUUID();
-    const {error}=await db.from("whatsapp_connections").update({session_reference:reference,updated_at:new Date().toISOString()}).eq("id",connection.id);
-    if(error)throw error;
+app.post("/internal/whatsapp/participants/add",async(req,res)=>{
+  try{
+    const raw=(req as RawBodyRequest).rawBody;
+    const supplied=String(req.header("x-encontre-signature")||"").toLowerCase();
+    if(!raw||!/^[a-f0-9]{64}$/.test(supplied)){
+      res.status(401).json({ok:false,error:"invalid_internal_signature"});
+      return;
+    }
+    const secret=await webhookSecret();
+    const expected=createHmac("sha256",secret).update(raw).digest();
+    const actual=Buffer.from(supplied,"hex");
+    if(actual.length!==expected.length||!timingSafeEqual(actual,expected)){
+      res.status(401).json({ok:false,error:"invalid_internal_signature"});
+      return;
+    }
+    const parsed=z.object({
+      event_id:z.string().min(1).max(128),
+      operation_id:z.string().uuid(),
+      group_id:z.string().endsWith("@g.us"),
+      group_type:z.enum(["community","subgroup"]),
+      phone:z.string().regex(/^\d{8,15}$/),
+    }).safeParse(req.body);
+    if(!parsed.success){
+      res.status(422).json({ok:false,error:"invalid_internal_access_payload"});
+      return;
+    }
+    const payload=parsed.data;
+    const {data:operation,error:operationError}=await db.from("access_operations")
+      .select("id,member_id,whatsapp_group_id,operation_type,status,attempts,external_operation_id")
+      .eq("id",payload.operation_id).maybeSingle();
+    if(operationError)throw operationError;
+    if(!operation||operation.operation_type!=="add"||operation.status!=="processing"){
+      res.status(409).json({ok:false,error:"access_operation_not_dispatchable"});
+      return;
+    }
+    const [groupResult,memberResult,membershipResult]=await Promise.all([
+      db.from("whatsapp_groups").select("id,external_group_id,group_type,is_active,sync_status")
+        .eq("id",operation.whatsapp_group_id).maybeSingle(),
+      db.from("members").select("id,phone_e164,phone").eq("id",operation.member_id).maybeSingle(),
+      db.from("group_memberships").select("id,status")
+        .eq("member_id",operation.member_id).eq("whatsapp_group_id",operation.whatsapp_group_id).maybeSingle(),
+    ]);
+    if(groupResult.error)throw groupResult.error;
+    if(memberResult.error)throw memberResult.error;
+    if(membershipResult.error)throw membershipResult.error;
+    const group=groupResult.data;
+    const member=memberResult.data;
+    const membership=membershipResult.data;
+    const storedPhone=String(member?.phone_e164||member?.phone||"").replace(/\D/g,"");
+    if(!group||group.external_group_id!==payload.group_id||group.group_type!==payload.group_type||!group.is_active||
+       !member||storedPhone!==payload.phone||!membership||!["pending_invitation","invited","joined"].includes(membership.status)){
+      res.status(409).json({ok:false,error:"access_operation_context_mismatch"});
+      return;
+    }
+    if(membership.status==="joined"){
+      res.status(200).json({ok:true,data:{status:"already_member",phone:payload.phone,action:"add"}});
+      return;
+    }
+    const participantJid=payload.phone+"@s.whatsapp.net";
+    // An invite was already sent for this operation: never spam the person.
+    // Only check whether they have joined in the meantime (missed event).
+    const inviteMarker=String((operation as any).external_operation_id||"");
+    if(inviteMarker.startsWith("invite-sent:")){
+      const sentAt=Date.parse(inviteMarker.slice("invite-sent:".length));
+      const present=await isParticipantInGroup(group.external_group_id,payload.phone).catch(()=>null);
+      if(present){
+        await forwardParticipantEvents({action:"add",id:group.external_group_id,participants:[participantJid]});
+        res.status(200).json({ok:true,data:{status:"already_member",phone:payload.phone,action:"add"},confirmation:"Participant joined through the invite; membership verified."});
+        return;
+      }
+      if(Number.isFinite(sentAt)&&Date.now()-sentAt<24*3600*1000){
+        res.status(202).json({ok:true,data:{status:"invite_pending",phone:payload.phone,action:"add"},confirmation:"Invite already sent; waiting for the participant to accept it."});
+        return;
+      }
+    }
+    try{
+      await db.from("audit_logs").insert({
+        member_id:operation.member_id,
+        action:"whatsapp.access_operation_attempted",
+        entity_type:"access_operation",
+        entity_id:operation.id,
+        new_values:{operation_type:"add",attempt:Number(operation.attempts||0),group_id:group.id,group_type:group.group_type,executor:"railway_session_coordinator"},
+      });
+    }catch(auditError){console.warn("Could not write WhatsApp access attempt audit log",auditError);}
+    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID));
+    if(result.status==="already_member"||result.status==="added_verified"){
+      // Membership was verified against fresh WhatsApp metadata. Confirm the
+      // Community first, then the announcements group (a linked subgroup).
+      const targets=[group.external_group_id];
+      if(result.announcementJid&&result.announcementJid!==group.external_group_id)targets.push(result.announcementJid);
+      for(const jid of targets)await forwardParticipantEvents({action:"add",id:jid,participants:[participantJid]});
+      res.status(200).json({ok:true,data:result,confirmation:"WhatsApp membership verified and reconciled."});
+      return;
+    }
+    if(result.status==="invite_sent"){
+      await db.from("access_operations").update({external_operation_id:"invite-sent:"+new Date().toISOString()}).eq("id",operation.id);
+      console.info("WhatsApp add blocked by participant privacy; invite sent",{operationId:operation.id,method:result.inviteMethod,whatsappStatus:result.whatsappStatus});
+      res.status(202).json({ok:true,data:result,confirmation:"WhatsApp privacy blocked a direct add; an invite was sent to the participant."});
+      return;
+    }
+    res.status(202).json({ok:true,data:result,confirmation:"Request submitted; membership is pending the signed WhatsApp participant event."});
+  }catch(error){
+    const failure=error as any;
+    console.error("Internal WhatsApp access operation failed",{
+      errorName:failure?.name??null,
+      message:failure?.message??String(error),
+      statusCode:failure?.output?.statusCode??failure?.statusCode??null,
+      outputPayload:failure?.output?.payload??null,
+      stack:failure?.stack??null,
+    });
+    res.status(502).json({ok:false,error:"internal_whatsapp_access_failed",message:error instanceof Error?error.message:"Unknown error"});
   }
-  if(reference==="legacy-root")return path.resolve(env.AUTH_DIR);
-  if(!/^[0-9a-f-]{36}$/i.test(reference))throw new Error("Invalid WhatsApp session reference");
-  return path.resolve(env.AUTH_DIR,"sessions",reference);
+});
+
+app.post("/internal/whatsapp/participants/remove",async(req,res)=>{
+  try{
+    const raw=(req as RawBodyRequest).rawBody;
+    const supplied=String(req.header("x-encontre-signature")||"").toLowerCase();
+    if(!raw||!/^[a-f0-9]{64}$/.test(supplied)){res.status(401).json({ok:false,error:"invalid_internal_signature"});return;}
+    const secret=await webhookSecret();
+    const expected=createHmac("sha256",secret).update(raw).digest();
+    const actual=Buffer.from(supplied,"hex");
+    if(actual.length!==expected.length||!timingSafeEqual(actual,expected)){res.status(401).json({ok:false,error:"invalid_internal_signature"});return;}
+    const parsed=z.object({
+      event_id:z.string().min(1).max(128),
+      operation_id:z.string().uuid(),
+      group_id:z.string().endsWith("@g.us"),
+      group_type:z.enum(["community","subgroup"]),
+      phone:z.string().regex(/^\d{8,15}$/),
+    }).safeParse(req.body);
+    if(!parsed.success){res.status(422).json({ok:false,error:"invalid_internal_access_payload"});return;}
+    const payload=parsed.data;
+    const {data:operation,error:operationError}=await db.from("access_operations")
+      .select("id,member_id,whatsapp_group_id,operation_type,status,attempts")
+      .eq("id",payload.operation_id).maybeSingle();
+    if(operationError)throw operationError;
+    if(!operation||operation.operation_type!=="remove"||operation.status!=="processing"){
+      res.status(409).json({ok:false,error:"access_operation_not_dispatchable"});return;
+    }
+    const [groupResult,memberResult,membershipResult]=await Promise.all([
+      db.from("whatsapp_groups").select("id,external_group_id,group_type,is_active")
+        .eq("id",operation.whatsapp_group_id).maybeSingle(),
+      db.from("members").select("id,phone_e164,phone").eq("id",operation.member_id).maybeSingle(),
+      db.from("group_memberships").select("id,status")
+        .eq("member_id",operation.member_id).eq("whatsapp_group_id",operation.whatsapp_group_id).maybeSingle(),
+    ]);
+    if(groupResult.error)throw groupResult.error;
+    if(memberResult.error)throw memberResult.error;
+    if(membershipResult.error)throw membershipResult.error;
+    const group=groupResult.data,member=memberResult.data,membership=membershipResult.data;
+    const storedPhone=String(member?.phone_e164||member?.phone||"").replace(/\D/g,"");
+    if(!group||group.external_group_id!==payload.group_id||group.group_type!==payload.group_type||!group.is_active||
+       !member||storedPhone!==payload.phone||!membership||!["removal_pending","joined"].includes(membership.status)){
+      res.status(409).json({ok:false,error:"access_operation_context_mismatch"});return;
+    }
+    const removalAudit=await db.from("audit_logs").insert({
+      member_id:operation.member_id,action:"whatsapp.access_operation_attempted",
+      entity_type:"access_operation",entity_id:operation.id,
+      new_values:{operation_type:"remove",attempt:Number(operation.attempts||0),group_id:group.id,executor:"railway_access_worker"},
+    });
+    if(removalAudit.error)console.warn("Could not write WhatsApp removal attempt audit log",removalAudit.error);
+    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",env.COMMUNITY_JID));
+    if(result.status==="not_member"){
+      await forwardParticipantEvents({action:"remove",id:group.external_group_id,participants:[payload.phone+"@s.whatsapp.net"]});
+      res.status(200).json({ok:true,data:result,confirmation:"Absence verified against WhatsApp participant metadata and reconciled."});return;
+    }
+    res.status(202).json({ok:true,data:result,confirmation:"Removal request submitted; membership remains pending until WhatsApp confirms participant removal."});
+  }catch(error){
+    const failure=error as any;
+    console.error("Internal WhatsApp removal failed",{message:failure?.message??String(error),statusCode:failure?.output?.statusCode??failure?.statusCode??null});
+    res.status(502).json({ok:false,error:"internal_whatsapp_removal_failed",message:error instanceof Error?error.message:"Unknown error"});
+  }
+});
+
+async function forwardParticipantEvents(payload:any){
+  const action=String(payload?.action||"");
+  if(!["add","remove"].includes(action))return;
+  const groupId=String(payload?.id||"");
+  if(!groupId.endsWith("@g.us"))return;
+  const participants=Array.isArray(payload?.participants)?payload.participants:[];
+  const secret=await webhookSecret();
+  for(const item of participants){
+    const rawIdentity=String(typeof item==="string"?item:item?.id||item?.jid||"");
+    if(!rawIdentity)continue;
+    const phone=await resolveWhatsAppPhoneNumber(
+      rawIdentity,
+      typeof item==="string"?"":String(item?.phoneNumber||""),
+      typeof item==="string"?"":String(item?.lid||"")
+    );
+    if(!phone){
+      console.warn("WhatsApp participant event skipped: PN/LID identity could not be resolved",{groupId});
+      continue;
+    }
+    const participantJid=phone+"@s.whatsapp.net";
+    const event={
+      event:action==="add"?"whatsapp.participant_added":"whatsapp.participant_removed",
+      action,group_id:groupId,participant_jid:participantJid,
+      event_id:crypto.randomUUID(),occurred_at:new Date().toISOString()
+    };
+    if(action==="remove"){
+      const removalResponse=await fetch(env.SUPABASE_URL.replace(/\/+$/,"")+"/rest/v1/rpc/confirm_whatsapp_participant_removed",{
+        method:"POST",
+        headers:{"content-type":"application/json","apikey":env.SUPABASE_SERVICE_ROLE_KEY,"authorization":"Bearer "+env.SUPABASE_SERVICE_ROLE_KEY},
+        body:JSON.stringify({p_event_id:event.event_id,p_external_group_id:groupId,p_participant_phone:phone,p_occurred_at:event.occurred_at})
+      });
+      if(!removalResponse.ok)console.error("Supabase removal confirmation rejected",removalResponse.status,(await removalResponse.text()).slice(0,300));
+      continue;
+    }
+    const raw=JSON.stringify(event);
+    const signature=createHmac("sha256",secret).update(raw).digest("hex");
+    const response=await fetch(env.SUPABASE_URL.replace(/\/+$/,"")+"/functions/v1/whatsapp-confirmation",{
+      method:"POST",headers:{"content-type":"application/json","x-encontre-signature":signature},body:raw
+    });
+    if(!response.ok)console.error("Supabase participant event rejected",response.status,(await response.text()).slice(0,300));
+  }
 }
-function connectionOptions(connectionId:string,authDir:string){
-  return {
-    authDir,
-    onEvent:async(type:string,payload:any)=>{
-      if(type==="connection.open"||type==="connection.close"){
-        try{await persistWhatsAppConnectionState(connectionId,type,payload);}
-        catch(error){console.error("WhatsApp connection state persistence failed",error);}
-      }
-      if(type==="group.participants.update"){
-        try{await forwardParticipantEvents(payload);}
-        catch(error){console.error("Supabase participant event forwarding failed",error);}
-      }
-    },
-  };
+async function persistWhatsAppConnectionState(type:string,payload:any){
+  const {data:rootGroup,error:groupError}=await db.from("whatsapp_groups")
+    .select("community_id")
+    .eq("external_group_id",env.COMMUNITY_JID)
+    .eq("group_type","community")
+    .eq("is_active",true)
+    .maybeSingle();
+  if(groupError)throw groupError;
+  if(!rootGroup?.community_id){
+    console.warn("WhatsApp connection state not persisted: active root community mapping not found");
+    return;
+  }
+  const now=new Date().toISOString();
+  const connected=type==="connection.open";
+  const state=connected?"connected":payload?.state==="logged_out"?"error":"disconnected";
+  const patch=connected
+    ? {connection_status:"connected",last_connected_at:now,last_error:null,updated_at:now}
+    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,updated_at:now};
+  const {error}=await db.from("whatsapp_connections")
+    .update(patch)
+    .eq("community_id",rootGroup.community_id)
+    .eq("provider","baileys");
+  if(error)throw error;
+  console.info("WhatsApp connection state persisted",{state,reason:payload?.reason||null,statusCode:payload?.statusCode??null});
 }
+
 if(env.WHATSAPP_CONNECTION_ENABLED){
-  void restoreSelectedConnection().catch(error=>console.error("Selected WhatsApp administrator session restore failed",error));
+void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
+  if(type==="connection.open"||type==="connection.close"){
+    try{await persistWhatsAppConnectionState(type,payload);}catch(e){console.error("WhatsApp connection state persistence failed",e);}
+  }
+  if(type==="group.participants.update"){
+    try{await forwardParticipantEvents(payload);}catch(e){console.error("Supabase participant event forwarding failed",e);}
+  }
+}}).catch(e=>console.error("WhatsApp startup failed",e));
 }else{
   console.warn("WhatsApp connection disabled by WHATSAPP_CONNECTION_ENABLED=false; no Baileys socket will be opened.");
 }
