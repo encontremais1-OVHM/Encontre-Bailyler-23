@@ -2,6 +2,7 @@ import { createHmac, randomUUID } from "node:crypto";
 
 type RpcClient = {
   rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data: any; error: any }>;
+  from?: (table: string) => any;
 };
 type Coordinator = {
   readStatus(): Promise<{ paused: boolean; circuit_state: string; [key: string]: unknown }>;
@@ -72,6 +73,24 @@ export class AccessOperationWorker {
         return;
       }
 
+      // Supabase-only preflight: do not claim jobs until an administrator
+      // session is selected, connected and explicitly verified.
+      if (this.options.db.from) {
+        const { data: connection, error: connectionError } = await this.options.db
+          .from("whatsapp_connections")
+          .select("id")
+          .eq("is_selected", true)
+          .eq("connection_status", "connected")
+          .eq("is_admin_verified", true)
+          .limit(1)
+          .maybeSingle();
+        if (connectionError) throw connectionError;
+        if (!connection) {
+          this.lastError = "whatsapp_admin_session_not_ready";
+          return;
+        }
+      }
+
       const { data, error } = await this.options.db.rpc("claim_whatsapp_access_operation", {
         p_worker_id: this.workerId,
         p_lease_seconds: this.options.leaseSeconds,
@@ -116,7 +135,8 @@ export class AccessOperationWorker {
         // WhatsApp membership has been confirmed. Park it until the signed
         // participant event arrives; never re-send or poll the participant list.
         const invitePending = responseBody?.data?.status === "invite_pending" || responseBody?.data?.status === "invite_sent";
-        await this.finish(op, "awaiting_confirmation", invitePending ? "Pedido de convite enviado; aguarda confirmação real do WhatsApp." : "Pedido enviado; aguarda evento real de entrada do WhatsApp.", null, responseBody?.data?.messageId || null);
+        const externalOperationId = invitePending ? "invite-sent:" + new Date().toISOString() : responseBody?.data?.messageId || null;
+        await this.finish(op, "awaiting_confirmation", invitePending ? "Pedido de convite enviado; aguarda confirmação real do WhatsApp." : "Pedido enviado; aguarda evento real de entrada do WhatsApp.", null, externalOperationId);
         this.processed += 1;
         this.lastError = null;
       } else if (response.status === 408 || response.status === 425 || response.status >= 500) {
