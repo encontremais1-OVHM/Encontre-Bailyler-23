@@ -22,6 +22,7 @@ const env=z.object({
   WHATSAPP_RATE_LIMIT_COOLDOWN_MS:z.coerce.number().int().min(60000).max(86400000).default(21600000),
   WHATSAPP_MUTATION_QUEUE_MAX:z.coerce.number().int().min(1).max(500).default(100),
   ACCESS_WORKER_ENABLED:z.enum(["true","false"]).default("false").transform(value=>value==="true"),
+  WHATSAPP_CONNECTION_ENABLED:z.enum(["true","false"]).default("false").transform(value=>value==="true"),
   ACCESS_WORKER_POLL_INTERVAL_MS:z.coerce.number().int().min(1000).max(60000).default(10000),
   ACCESS_WORKER_LEASE_SECONDS:z.coerce.number().int().min(30).max(900).default(180),
 }).parse(process.env);
@@ -294,6 +295,7 @@ async function persistWhatsAppConnectionState(type:string,payload:any){
   console.info("WhatsApp connection state persisted",{state,reason:payload?.reason||null,statusCode:payload?.statusCode??null});
 }
 
+if(env.WHATSAPP_CONNECTION_ENABLED){
 void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
   if(type==="connection.open"||type==="connection.close"){
     try{await persistWhatsAppConnectionState(type,payload);}catch(e){console.error("WhatsApp connection state persistence failed",e);}
@@ -302,6 +304,9 @@ void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
     try{await forwardParticipantEvents(payload);}catch(e){console.error("Supabase participant event forwarding failed",e);}
   }
 }}).catch(e=>console.error("WhatsApp startup failed",e));
+}else{
+  console.warn("WhatsApp connection disabled by WHATSAPP_CONNECTION_ENABLED=false; no Baileys socket will be opened.");
+}
 
 app.get("/health",async(_req,res)=>res.json({ok:true,service:"encontre-mais-community-whatsapp-api",provider:"baileys-whatsapp-web",whatsapp:{state:status().state,connected:status().connected},orchestrator:await mutationCoordinator.readStatus()}));
 app.get("/v1/session",...secure,(_req,res)=>res.json({ok:true,data:{...status(),qrAvailable:Boolean(currentQr()),pairingCodeAvailable:Boolean(currentPairingCode())}}));
@@ -318,6 +323,7 @@ app.post("/v1/access/orchestrator/pause",...secure,async(req,res)=>{
   }
 });
 app.post("/v1/session/connect",...secure,async(_req,res)=>{
+  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused",message:"A ligação WhatsApp está suspensa por segurança. Aguarde a revisão da conta e a autorização do Superadmin."});return;}
   try{
     // A rejected (401/403) stored session must be recoverable even if normal
     // access mutations are paused or the rate-limit circuit is open.
@@ -331,6 +337,7 @@ app.get("/v1/session/qr",...secure,async(_req,res)=>{
   res.json({ok:true,data:{qr,qrDataUrl:await QRCode.toDataURL(qr),expiresInSeconds:60}});
 });
 app.post("/v1/session/pairing-code",...secure,async(req,res)=>{
+  if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused",message:"A ligação WhatsApp está suspensa por segurança. Aguarde a revisão da conta e a autorização do Superadmin."});return;}
   const parsed=z.object({phoneNumber:z.string().regex(/^\+?[1-9]\d{7,14}$/)}).safeParse(req.body);
   if(!parsed.success){res.status(400).json({ok:false,error:"invalid_phone_number"});return;}
   try{res.json({ok:true,data:{pairingCode:await runSessionMutation("session.pairing-code",()=>pairing(parsed.data.phoneNumber.replace(/\D/g,"")))}});}
