@@ -20,7 +20,7 @@ let reconnectAttempt=0;
 let sessionGeneration=0;
 
 export function status(){
-  return {state:connectionState,connected:connectionState==="open",phone:sock?.user?.id?.split(":")[0]??null,name:sock?.user?.name??null,registered,lastError};
+  return {state:connectionState,connected:connectionState==="open",qrAvailable:Boolean(qr),pairingCodeAvailable:Boolean(pairingCode),phone:sock?.user?.id?.split(":")[0]??null,name:sock?.user?.name??null,registered,lastError};
 }
 export const currentQr=()=>qr;
 export const currentPairingCode=()=>pairingCode;
