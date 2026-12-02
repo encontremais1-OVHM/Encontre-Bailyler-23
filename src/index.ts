@@ -6,7 +6,7 @@ import helmet from "helmet";
 import QRCode from "qrcode";
 import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
-import {connect,status,currentQr,currentPairingCode,pairing,logout,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber,isParticipantInGroup} from "./whatsapp.js";
+import {connect,status,currentQr,currentPairingCode,pairing,logout,disconnectPreservingCredentials,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber} from "./whatsapp.js";
 import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
 import {AccessOperationWorker} from "./access-operation-worker.js";
 import {AccessOperationScheduler} from "./access-operation-scheduler.js";
@@ -39,6 +39,107 @@ const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordina
 const runSessionRecovery=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runRecovery(label,task);
 const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
 const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
+
+// One active Baileys socket at a time, with independent persisted auth folders
+// for every administrator profile. Switching profiles never deletes credentials.
+let activeConnectionId:string|null=null;
+let activeCommunityJid:string|null=null;
+
+async function loadWhatsAppConnection(id:string){
+  const {data,error}=await db.from("whatsapp_connections")
+    .select("id,community_id,name,provider,connection_status,session_reference,phone_e164,is_selected,is_admin_verified")
+    .eq("id",id).maybeSingle();
+  if(error)throw error;
+  if(!data)throw new Error("WhatsApp connection profile not found");
+  if(data.provider!=="baileys")throw new Error("Unsupported WhatsApp connection provider");
+  return data;
+}
+async function loadConnectionCommunityJid(communityId:string){
+  const {data,error}=await db.from("whatsapp_groups")
+    .select("id,external_group_id,community_id")
+    .eq("community_id",communityId).eq("group_type","community")
+    .eq("is_active",true).eq("sync_status","synced").maybeSingle();
+  if(error)throw error;
+  if(!data?.external_group_id)throw new Error("No active synchronized WhatsApp Community is configured for this connection");
+  return String(data.external_group_id);
+}
+async function connectionAuthDir(connection:any){
+  let reference=String(connection.session_reference||"");
+  if(!reference){
+    reference=crypto.randomUUID();
+    const {error}=await db.from("whatsapp_connections").update({session_reference:reference,updated_at:new Date().toISOString()}).eq("id",connection.id);
+    if(error)throw error;
+  }
+  if(reference==="legacy-root")return path.resolve(env.AUTH_DIR);
+  if(!/^[0-9a-f-]{36}$/i.test(reference))throw new Error("Invalid WhatsApp session reference");
+  return path.resolve(env.AUTH_DIR,"sessions",reference);
+}
+function connectionOptions(connectionId:string,authDir:string){
+  return {
+    authDir,
+    onEvent:async(type:string,payload:any)=>{
+      if(type==="connection.open"||type==="connection.close"){
+        try{await persistWhatsAppConnectionState(connectionId,type,payload);}
+        catch(error){console.error("WhatsApp connection state persistence failed",error);}
+      }
+      if(type==="group.participants.update"){
+        try{await forwardParticipantEvents(payload);}
+        catch(error){console.error("Supabase participant event forwarding failed",error);}
+      }
+    },
+  };
+}
+async function persistWhatsAppConnectionState(connectionId:string,type:string,payload:any){
+  const now=new Date().toISOString();
+  const connected=type==="connection.open";
+  const statusCode=Number(payload?.statusCode??0);
+  const state=connected?"connected":payload?.state==="logged_out"||statusCode===401||statusCode===403?"error":"disconnected";
+  const patch:any=connected
+    ? {connection_status:"connected",phone_e164:String(payload?.phone||"").replace(/\\D/g,"")||null,last_connected_at:now,last_error:null,is_admin_verified:false,admin_verified_at:null,updated_at:now}
+    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,is_admin_verified:false,admin_verified_at:null,updated_at:now};
+  const {error}=await db.from("whatsapp_connections").update(patch).eq("id",connectionId);
+  if(error)throw error;
+  console.info("WhatsApp connection state persisted",{connectionId,state,reason:payload?.reason||null,statusCode:statusCode||null});
+}
+async function activateConnectionProfile(connectionId:string){
+  if(!env.WHATSAPP_CONNECTION_ENABLED)throw new Error("WhatsApp connection is disabled by WHATSAPP_CONNECTION_ENABLED");
+  const connection=await loadWhatsAppConnection(connectionId);
+  const communityJid=await loadConnectionCommunityJid(connection.community_id);
+  if(activeConnectionId!==connectionId&&status().state!=="disconnected"){
+    await disconnectPreservingCredentials();
+  }
+  const authDir=await connectionAuthDir(connection);
+  const now=new Date().toISOString();
+  const {error:clearError}=await db.from("whatsapp_connections")
+    .update({is_selected:false,updated_at:now}).eq("is_selected",true);
+  if(clearError)throw clearError;
+  const {error:selectError}=await db.from("whatsapp_connections")
+    .update({is_selected:true,connection_status:"connecting",is_admin_verified:false,admin_verified_at:null,last_error:null,updated_at:now})
+    .eq("id",connectionId);
+  if(selectError)throw selectError;
+  const {error:groupsError}=await db.from("whatsapp_groups")
+    .update({whatsapp_connection_id:connectionId,updated_at:now})
+    .eq("community_id",connection.community_id).eq("is_active",true);
+  if(groupsError)throw groupsError;
+  activeConnectionId=connectionId;
+  activeCommunityJid=communityJid;
+  await connect(connectionOptions(connectionId,authDir));
+  return status();
+}
+async function restoreSelectedConnection(){
+  const {data,error}=await db.from("whatsapp_connections")
+    .select("id,community_id,connection_status")
+    .eq("is_selected",true).maybeSingle();
+  if(error)throw error;
+  if(!data||data.connection_status==="error")return;
+  const communityJid=await loadConnectionCommunityJid(data.community_id);
+  const connection=await loadWhatsAppConnection(data.id);
+  const authDir=await connectionAuthDir(connection);
+  activeConnectionId=data.id;
+  activeCommunityJid=communityJid;
+  await connect(connectionOptions(data.id,authDir));
+}
+
 function auth(req:Request,res:Response,next:NextFunction){
   const a=Buffer.from(req.header("x-api-key")??"");const b=Buffer.from(env.SERVICE_API_KEY);
   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){res.status(401).json({ok:false,error:"unauthorized"});return;}next();
@@ -269,41 +370,8 @@ async function forwardParticipantEvents(payload:any){
     if(!response.ok)console.error("Supabase participant event rejected",response.status,(await response.text()).slice(0,300));
   }
 }
-async function persistWhatsAppConnectionState(type:string,payload:any){
-  const {data:rootGroup,error:groupError}=await db.from("whatsapp_groups")
-    .select("community_id")
-    .eq("external_group_id",env.COMMUNITY_JID)
-    .eq("group_type","community")
-    .eq("is_active",true)
-    .maybeSingle();
-  if(groupError)throw groupError;
-  if(!rootGroup?.community_id){
-    console.warn("WhatsApp connection state not persisted: active root community mapping not found");
-    return;
-  }
-  const now=new Date().toISOString();
-  const connected=type==="connection.open";
-  const state=connected?"connected":payload?.state==="logged_out"?"error":"disconnected";
-  const patch=connected
-    ? {connection_status:"connected",last_connected_at:now,last_error:null,updated_at:now}
-    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,updated_at:now};
-  const {error}=await db.from("whatsapp_connections")
-    .update(patch)
-    .eq("community_id",rootGroup.community_id)
-    .eq("provider","baileys");
-  if(error)throw error;
-  console.info("WhatsApp connection state persisted",{state,reason:payload?.reason||null,statusCode:payload?.statusCode??null});
-}
-
 if(env.WHATSAPP_CONNECTION_ENABLED){
-void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
-  if(type==="connection.open"||type==="connection.close"){
-    try{await persistWhatsAppConnectionState(type,payload);}catch(e){console.error("WhatsApp connection state persistence failed",e);}
-  }
-  if(type==="group.participants.update"){
-    try{await forwardParticipantEvents(payload);}catch(e){console.error("Supabase participant event forwarding failed",e);}
-  }
-}}).catch(e=>console.error("WhatsApp startup failed",e));
+  void restoreSelectedConnection().catch(error=>console.error("Selected WhatsApp administrator session restore failed",error));
 }else{
   console.warn("WhatsApp connection disabled by WHATSAPP_CONNECTION_ENABLED=false; no Baileys socket will be opened.");
 }
