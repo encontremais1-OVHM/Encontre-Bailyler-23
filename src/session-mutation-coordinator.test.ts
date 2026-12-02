@@ -52,3 +52,25 @@ test("persists the rate-limit circuit breaker across coordinator restarts",async
     await assert.rejects(restarted.run("blocked",async()=>true),/whatsapp_circuit_open/);
   }finally{await rm(f.directory,{recursive:true,force:true});}
 });
+
+
+test("allows serialized session recovery while paused and circuit is open",async()=>{
+  const f=await fixture();
+  try{
+    const coordinator=f.create();
+    await coordinator.setPaused(true,"Manutenção");
+    await coordinator.openCircuit("rate-overlimit");
+    const order:string[]=[];
+    let active=0;
+    let maximum=0;
+    const recovery=(name:string)=>coordinator.runRecovery(name,async()=>{
+      active+=1;maximum=Math.max(maximum,active);order.push(name+":start");
+      await new Promise(resolve=>setTimeout(resolve,10));
+      order.push(name+":end");active-=1;
+    });
+    await Promise.all([recovery("logout"),recovery("fresh-connect")]);
+    assert.equal(maximum,1);
+    assert.deepEqual(order,["logout:start","logout:end","fresh-connect:start","fresh-connect:end"]);
+    await assert.rejects(coordinator.run("normal-add",async()=>true),/whatsapp_access_paused/);
+  }finally{await rm(f.directory,{recursive:true,force:true});}
+});
