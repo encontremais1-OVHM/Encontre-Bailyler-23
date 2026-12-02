@@ -68,7 +68,7 @@ test("scheduler never overlaps worker ticks and stops cleanly", async () => {
 
 test("accepted WhatsApp add is parked until a real participant event; no retry is scheduled", async () => {
   const originalFetch = globalThis.fetch;
-  let finishArgs: Record<string, unknown> | null = null;
+  const finishCalls: Record<string, unknown>[] = [];
   globalThis.fetch = async () => new Response(JSON.stringify({
     ok: true,
     data: { status: "request_submitted" },
@@ -86,7 +86,7 @@ test("accepted WhatsApp add is parked until a real participant event; no retry i
           attempts: 1,
           lease_token: "lease-1",
         }, error: null };
-        if (name === "finish_whatsapp_access_operation") { finishArgs = args; return { data: { ok: true }, error: null }; }
+        if (name === "finish_whatsapp_access_operation") { finishCalls.push(args); return { data: { ok: true }, error: null }; }
         return { data: null, error: null };
       } },
       coordinator: { readStatus: async () => ({ paused: false, circuit_state: "closed" }), openCircuit: async () => undefined },
@@ -94,8 +94,8 @@ test("accepted WhatsApp add is parked until a real participant event; no retry i
       leaseSeconds: 180,
     });
     await worker.pollOnce();
-    assert.equal(finishArgs?.p_outcome, "awaiting_confirmation");
-    assert.equal(finishArgs?.p_retry_seconds, null);
+    assert.equal(finishCalls[0]?.p_outcome, "awaiting_confirmation");
+    assert.equal(finishCalls[0]?.p_retry_seconds, null);
   } finally {
     globalThis.fetch = originalFetch;
   }
