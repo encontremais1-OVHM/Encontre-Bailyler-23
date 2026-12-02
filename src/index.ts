@@ -224,7 +224,6 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
       res.status(200).json({ok:true,data:{status:"already_member",phone:payload.phone,action:"add"}});
       return;
     }
-    const participantJid=payload.phone+"@s.whatsapp.net";
     // An invitation is a one-shot action. Never poll WhatsApp participants to
     // discover whether it was accepted and never resend it automatically.
     const inviteMarker=String((operation as any).external_operation_id||"");
@@ -241,7 +240,7 @@ app.post("/internal/whatsapp/participants/add",async(req,res)=>{
         new_values:{operation_type:"add",attempt:Number(operation.attempts||0),group_id:group.id,group_type:group.group_type,executor:"railway_session_coordinator"},
       });
     }catch(auditError){console.warn("Could not write WhatsApp access attempt audit log",auditError);}
-    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",env.COMMUNITY_JID));
+    const result:any=await runSessionMutation("access.add:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"add",String(activeCommunityJid||env.COMMUNITY_JID)));
     if(result.status==="already_member"||result.status==="added_verified"){
       // Membership was verified against fresh WhatsApp metadata. Confirm the
       // Community first, then the announcements group (a linked subgroup).
@@ -318,7 +317,7 @@ app.post("/internal/whatsapp/participants/remove",async(req,res)=>{
       new_values:{operation_type:"remove",attempt:Number(operation.attempts||0),group_id:group.id,executor:"railway_access_worker"},
     });
     if(removalAudit.error)console.warn("Could not write WhatsApp removal attempt audit log",removalAudit.error);
-    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",env.COMMUNITY_JID));
+    const result:any=await runSessionMutation("access.remove:"+operation.id,()=>groupParticipantAction(group.external_group_id,payload.phone,"remove",String(activeCommunityJid||env.COMMUNITY_JID)));
     if(result.status==="not_member"){
       await forwardParticipantEvents({action:"remove",id:group.external_group_id,participants:[payload.phone+"@s.whatsapp.net"]});
       res.status(200).json({ok:true,data:result,confirmation:"Absence verified against WhatsApp participant metadata and reconciled."});return;
