@@ -45,7 +45,7 @@ export class AccessOperationWorker {
     return data;
   }
 
-  private async finish(op: ClaimedOperation, outcome: "dispatched" | "retry" | "permanent_failure", error: string | null, retrySeconds: number | null, externalOperationId: string | null = null) {
+  private async finish(op: ClaimedOperation, outcome: "awaiting_confirmation" | "retry" | "permanent_failure", error: string | null, retrySeconds: number | null, externalOperationId: string | null = null) {
     const { error: finishError } = await this.options.db.rpc("finish_whatsapp_access_operation", {
       p_operation_id: op.id,
       p_worker_id: this.workerId,
@@ -112,9 +112,11 @@ export class AccessOperationWorker {
         await this.options.coordinator.openCircuit(responseMessage || "WhatsApp rate limit (HTTP " + response.status + ")");
         await this.finish(op, "retry", responseMessage || "WhatsApp rate limit; circuit breaker opened.", 21_600);
       } else if (response.ok) {
+        // A successful HTTP response means the mutation was submitted, not that
+        // WhatsApp membership has been confirmed. Park it until the signed
+        // participant event arrives; never re-send or poll the participant list.
         const invitePending = responseBody?.data?.status === "invite_pending" || responseBody?.data?.status === "invite_sent";
-        const delay = invitePending ? 86_400 : this.retrySeconds(op.attempts);
-        await this.finish(op, "dispatched", invitePending ? "Convite enviado; aguarda aceitação e confirmação real." : "Pedido enviado; aguarda confirmação real do WhatsApp.", delay, responseBody?.data?.messageId || null);
+        await this.finish(op, "awaiting_confirmation", invitePending ? "Pedido de convite enviado; aguarda confirmação real do WhatsApp." : "Pedido enviado; aguarda evento real de entrada do WhatsApp.", null, responseBody?.data?.messageId || null);
         this.processed += 1;
         this.lastError = null;
       } else if (response.status === 408 || response.status === 425 || response.status >= 500) {
