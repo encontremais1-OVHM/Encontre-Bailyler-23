@@ -268,7 +268,36 @@ async function forwardParticipantEvents(payload:any){
     if(!response.ok)console.error("Supabase participant event rejected",response.status,(await response.text()).slice(0,300));
   }
 }
+async function persistWhatsAppConnectionState(type:string,payload:any){
+  const {data:rootGroup,error:groupError}=await db.from("whatsapp_groups")
+    .select("community_id")
+    .eq("external_group_id",env.COMMUNITY_JID)
+    .eq("group_type","community")
+    .eq("is_active",true)
+    .maybeSingle();
+  if(groupError)throw groupError;
+  if(!rootGroup?.community_id){
+    console.warn("WhatsApp connection state not persisted: active root community mapping not found");
+    return;
+  }
+  const now=new Date().toISOString();
+  const connected=type==="connection.open";
+  const state=connected?"connected":payload?.state==="logged_out"?"error":"disconnected";
+  const patch=connected
+    ? {connection_status:"connected",last_connected_at:now,last_error:null,updated_at:now}
+    : {connection_status:state,last_disconnected_at:now,last_error:payload?.error||null,updated_at:now};
+  const {error}=await db.from("whatsapp_connections")
+    .update(patch)
+    .eq("community_id",rootGroup.community_id)
+    .eq("provider","baileys");
+  if(error)throw error;
+  console.info("WhatsApp connection state persisted",{state,reason:payload?.reason||null,statusCode:payload?.statusCode??null});
+}
+
 void connect({authDir:path.resolve(env.AUTH_DIR),onEvent:async(type,payload)=>{
+  if(type==="connection.open"||type==="connection.close"){
+    try{await persistWhatsAppConnectionState(type,payload);}catch(e){console.error("WhatsApp connection state persistence failed",e);}
+  }
   if(type==="group.participants.update"){
     try{await forwardParticipantEvents(payload);}catch(e){console.error("Supabase participant event forwarding failed",e);}
   }

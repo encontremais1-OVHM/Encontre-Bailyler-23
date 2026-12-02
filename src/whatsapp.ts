@@ -84,6 +84,12 @@ export async function connect(next?:Options):Promise<void>{
         }
         communitySnapshotCache=null;communitySnapshotCooldownUntil=0;communitySnapshotInFlight=null;
         connectionState=terminalAuthFailure?"logged_out":"disconnected";sock=null;qr=null;pairingCode=null;
+        void options?.onEvent("connection.close",{
+          state:connectionState,
+          phone:wa.user?.id?.split(":")[0]??null,
+          statusCode:code??null,
+          error:lastError,
+        });
         if(!terminalAuthFailure&&options&&!reconnectTimer){
           // WhatsApp deliberately closes the stream with 515 after a device
           // has been paired. This is a protocol instruction to reconnect now,
@@ -158,6 +164,7 @@ export async function logout(){
     logger.warn({error:error instanceof Error?error.message:"WhatsApp logout failed"},"WhatsApp socket logout failed; clearing persisted credentials anyway");
   }finally{
     if(options)await clearWhatsAppCredentials(options.authDir);
+    await options?.onEvent("connection.close",{state:"disconnected",phone:old?.user?.id?.split(":")[0]??null,statusCode:null,error:null,reason:"manual_logout"});
   }
 }
 export function socket(){return requireSocket();}
