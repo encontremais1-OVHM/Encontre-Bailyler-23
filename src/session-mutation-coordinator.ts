@@ -155,6 +155,33 @@ export class SessionMutationCoordinator {
     return execution;
   }
 
+  /**
+   * Recovery actions (logout and a fresh pairing attempt) must remain available
+   * when access mutations are paused or the rate-limit circuit is open.
+   * They still share the same FIFO tail, so they never overlap WhatsApp writes.
+   */
+  async runRecovery<T>(label: string, task: () => Promise<T>): Promise<T> {
+    await this.ready;
+    // Recovery is the escape hatch for a rejected session or an accidentally
+    // paused coordinator. It is deliberately not rejected by the normal queue cap.
+    this.pending += 1;
+    const execution = this.tail.then(async () => {
+      this.pending = Math.max(0, this.pending - 1);
+      this.inFlight = true;
+      try {
+        this.state.lastMutationAt = Date.now();
+        await this.persist();
+        return await task();
+      } finally {
+        this.inFlight = false;
+        this.state.lastMutationAt = Date.now();
+        await this.persist();
+      }
+    });
+    this.tail = execution.then(() => undefined, () => undefined);
+    return execution;
+  }
+
   async readStatus() {
     await this.ready;
     return this.snapshot();
