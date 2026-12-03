@@ -303,6 +303,20 @@ async function selfAliasesForSocket(wa:any){
   const selfJid=String(wa.user?.id??"");
   if(!selfJid)throw new Error("WhatsApp did not expose the connected account identity; permissions cannot be verified");
   const aliases=await jidAliases(wa,selfJid,String(wa.user?.lid??""),String(wa.user?.phoneNumber??""));
+  // On some linked-device sessions the socket identifies itself by phone number
+  // while Community metadata lists participants only by LID. Resolve the single
+  // connected account once during verification; do not perform a reverse lookup
+  // for every participant or during periodic polling.
+  const selfPhoneJid=[...aliases].find(isPnJid);
+  if(selfPhoneJid&&typeof wa.findUserId==="function"&&![...aliases].some(isLidJid)){
+    try{
+      const mapped=await wa.findUserId(selfPhoneJid);
+      if(typeof mapped?.lid==="string"&&isLidJid(normalizeJid(mapped.lid)))aliases.add(normalizeJid(mapped.lid));
+      if(typeof mapped?.phoneNumber==="string")aliases.add(normalizeJid(mapped.phoneNumber));
+    }catch(error){
+      logger.debug({error:error instanceof Error?error.message:"self PN/LID mapping unavailable"},"Could not resolve connected administrator PN to LID");
+    }
+  }
   if(aliases.size===0)throw new Error("Could not resolve the connected WhatsApp account identity; permissions cannot be verified");
   return aliases;
 }
