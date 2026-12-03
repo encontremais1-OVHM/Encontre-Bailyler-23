@@ -6,7 +6,7 @@ import helmet from "helmet";
 import QRCode from "qrcode";
 import {createClient} from "@supabase/supabase-js";
 import {z} from "zod";
-import {connect,status,currentQr,currentPairingCode,pairing,logout,disconnectPreservingCredentials,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber} from "./whatsapp.js";
+import {connect,status,currentQr,currentPairingCode,pairing,logout,disconnectPreservingCredentials,getCommunity,isSelfAdmin,isSelfOwner,participantAction,listCommunities,groupDiagnostics,groupParticipants,groupParticipantAction,groupInviteLink,groupProfilePicture,sendTextMessage,inspectCommunityDiscovery,resolveWhatsAppPhoneNumber} from "./whatsapp.js";
 import {SessionMutationCoordinator} from "./session-mutation-coordinator.js";
 import {AccessOperationWorker} from "./access-operation-worker.js";
 import {AccessOperationScheduler} from "./access-operation-scheduler.js";
@@ -518,6 +518,14 @@ app.get("/v1/communities",...secure,async(req,res)=>{
     const refreshImages=String(req.query.refresh_images||"").toLowerCase()==="true";
     res.json({ok:true,data:{communities:await listCommunities(String(activeCommunityJid||env.COMMUNITY_JID),refreshImages)}});
   }catch(e){res.status(502).json({ok:false,error:"communities_unavailable",message:e instanceof Error?e.message:"Unknown error"});}
+});
+app.get("/v1/groups/:jid/diagnostics",...secure,async(req,res)=>{
+  try{
+    const refreshImage=String(req.query.refresh_image||"").toLowerCase()!=="false";
+    res.json({ok:true,data:await groupDiagnostics(String(req.params.jid),refreshImage)});
+  }catch(e){
+    res.status(502).json({ok:false,error:"group_diagnostics_unavailable",message:e instanceof Error?e.message:"Unknown error"});
+  }
 });
 app.get("/v1/groups/:jid/participants",...secure,async(req,res)=>{
   try{res.json({ok:true,data:{participants:await groupParticipants(String(req.params.jid),String(activeCommunityJid||env.COMMUNITY_JID))}});}
