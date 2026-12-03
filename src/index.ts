@@ -513,9 +513,11 @@ app.get("/v1/community",...secure,async(_req,res)=>{
     res.status(statusCode===403?403:502).json({ok:false,error:"community_unavailable",message:e instanceof Error?e.message:"Unknown error"});
   }
 });
-app.get("/v1/communities",...secure,async(_req,res)=>{
-  try{res.json({ok:true,data:{communities:await listCommunities(String(activeCommunityJid||env.COMMUNITY_JID))}});}
-  catch(e){res.status(502).json({ok:false,error:"communities_unavailable",message:e instanceof Error?e.message:"Unknown error"});}
+app.get("/v1/communities",...secure,async(req,res)=>{
+  try{
+    const refreshImages=String(req.query.refresh_images||"").toLowerCase()==="true";
+    res.json({ok:true,data:{communities:await listCommunities(String(activeCommunityJid||env.COMMUNITY_JID),refreshImages)}});
+  }catch(e){res.status(502).json({ok:false,error:"communities_unavailable",message:e instanceof Error?e.message:"Unknown error"});}
 });
 app.get("/v1/groups/:jid/participants",...secure,async(req,res)=>{
   try{res.json({ok:true,data:{participants:await groupParticipants(String(req.params.jid),String(activeCommunityJid||env.COMMUNITY_JID))}});}
