@@ -37,6 +37,7 @@ const mutationCoordinator=new SessionMutationCoordinator({
 });
 const runSessionMutation=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.run(label,task);
 const runSessionRecovery=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runRecovery(label,task);
+const runSessionInspection=<T>(label:string,task:()=>Promise<T>)=>mutationCoordinator.runInspection(label,task);
 const accessWorker=new AccessOperationWorker({db,coordinator:mutationCoordinator,port:env.PORT,leaseSeconds:env.ACCESS_WORKER_LEASE_SECONDS});
 const accessScheduler=new AccessOperationScheduler(accessWorker,env.ACCESS_WORKER_POLL_INTERVAL_MS);
 
@@ -105,6 +106,22 @@ async function activateConnectionProfile(connectionId:string){
   if(!env.WHATSAPP_CONNECTION_ENABLED)throw new Error("WhatsApp connection is disabled by WHATSAPP_CONNECTION_ENABLED");
   const connection=await loadWhatsAppConnection(connectionId);
   const communityJid=await loadConnectionCommunityJid(connection.community_id);
+  // Idempotent connect: do not reset a live selected profile to "connecting"
+  // or erase its admin verification when the user clicks the button again.
+  if(activeConnectionId===connectionId){
+    if(status().connected){
+      const {error}=await db.from("whatsapp_connections").update({
+        is_selected:true,connection_status:"connected",last_error:null,updated_at:new Date().toISOString(),
+      }).eq("id",connectionId);
+      if(error)throw error;
+      activeCommunityJid=communityJid;
+      return status();
+    }
+    if(status().state==="connecting"||status().state==="qr"){
+      activeCommunityJid=communityJid;
+      return status();
+    }
+  }
   if(activeConnectionId!==connectionId&&status().state!=="disconnected"){
     await disconnectPreservingCredentials();
   }
@@ -442,7 +459,7 @@ app.post("/v1/connections/:id/verify-admin",...secure,async(req,res)=>{
   if(id!==activeConnectionId||!status().connected){res.status(409).json({ok:false,error:"connection_profile_not_connected"});return;}
   if(!env.WHATSAPP_CONNECTION_ENABLED){res.status(423).json({ok:false,error:"whatsapp_connection_paused"});return;}
   try{
-    const result=await runSessionMutation("session.profile.verify-admin:"+id,async()=>{
+    const result=await runSessionInspection("session.profile.verify-admin:"+id,async()=>{
       const community=await getCommunity(String(activeCommunityJid||env.COMMUNITY_JID));
       const isOwner=await isSelfOwner(community.owner,community.ownerPn);
       const isAdmin=await isSelfAdmin(community.participants,community.owner,community.ownerPn);
