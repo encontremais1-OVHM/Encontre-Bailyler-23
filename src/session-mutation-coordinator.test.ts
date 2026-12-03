@@ -92,7 +92,10 @@ test("read-only inspections remain FIFO with participant mutations",async()=>{
   try{
     const coordinator=f.create();
     const order:string[]=[];
-    const first=coordinator.run("mutation",async()=>{order.push("mutation:start");await new Promise(resolve=>setTimeout(resolve,10));order.push("mutation:end");});
+    let mutationStarted!:()=>void;
+    const started=new Promise<void>((resolve)=>{mutationStarted=resolve;});
+    const first=coordinator.run("mutation",async()=>{order.push("mutation:start");mutationStarted();await new Promise(resolve=>setTimeout(resolve,10));order.push("mutation:end");});
+    await started;
     const second=coordinator.runInspection("inspection",async()=>{order.push("inspection");});
     await Promise.all([first,second]);
     assert.deepEqual(order,["mutation:start","mutation:end","inspection"]);
