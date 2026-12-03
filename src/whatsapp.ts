@@ -393,9 +393,11 @@ const profilePictureCache=new Map<string,{url:string|null;expiresAt:number}>();
 const profilePictureInFlight=new Map<string,Promise<string|null>>();
 function isRateLimitError(error:unknown){const message=error instanceof Error?error.message:String(error??"");return /rate[-_ ]?overlimit|rate.?limit|too many requests|http.?429/i.test(message);}
 async function cachedProfilePictureUrl(wa:any,jid:string,forceRefresh=false):Promise<string|null>{const key=normalizeJid(jid);const cached=profilePictureCache.get(key);if(!forceRefresh&&cached&&cached.expiresAt>Date.now())return cached.url;const pending=profilePictureInFlight.get(key);if(pending)return pending;const task=Promise.resolve().then(()=>wa.profilePictureUrl(jid,"image")).then((url:any)=>typeof url==="string"?url:null).catch(()=>null).then((url)=>{profilePictureCache.set(key,{url,expiresAt:Date.now()+10*60*1000});return url;}).finally(()=>profilePictureInFlight.delete(key));profilePictureInFlight.set(key,task);return task;}
-async function fetchCommunitySnapshot(wa:any,jid:string):Promise<CommunitySnapshot>{
+async function fetchCommunitySnapshot(wa:any,jid:string,forceRefresh=false):Promise<CommunitySnapshot>{
   const now=Date.now();const cached=communitySnapshotCache?.socket===wa?communitySnapshotCache:null;
-  if(cached&&now-cached.fetchedAt<5*60_000)return cached.snapshot;
+  // Explicit Superadmin reconciliation must bypass the five-minute snapshot cache,
+  // otherwise groups just added to the connected account remain invisible.
+  if(!forceRefresh&&cached&&now-cached.fetchedAt<5*60_000)return cached.snapshot;
   if(communitySnapshotInFlight)return communitySnapshotInFlight;
   if(now<communitySnapshotCooldownUntil){if(cached)return cached.snapshot;throw new Error("rate-overlimit: WhatsApp is temporarily limiting participating-groups queries; retry after the cooldown");}
   const task=(async()=>{
@@ -779,7 +781,7 @@ export async function participantAction(jid:string,phone:string,action:"add"|"re
 
 export async function listCommunities(configuredJid:string,refreshImages=false){
   const wa=requireSocket() as any;
-  const snapshot=await fetchCommunitySnapshot(wa,configuredJid);
+  const snapshot=await fetchCommunitySnapshot(wa,configuredJid,refreshImages);
   const groups=snapshot.groups;
   const configuredId=normalizeJid(configuredJid);
   const byId=new Map(groups.filter(g=>g?.id).map(g=>[normalizeJid(String(g.id)),g]));
@@ -840,6 +842,38 @@ export async function listCommunities(configuredJid:string,refreshImages=false){
     });
   }
   return result;
+}
+
+export async function groupDiagnostics(jid:string,refreshImage=true){
+  const wa=requireSocket() as any;
+  const normalized=normalizeJid(jid);
+  if(!normalized.endsWith("@g.us"))throw new Error("Invalid WhatsApp group JID");
+  const metadata:any=await wa.groupMetadata(normalized);
+  if(!Array.isArray(metadata?.participants))throw new Error("WhatsApp did not return a verifiable participant list for this group");
+  const selfAliases=await selfAliasesForSocket(wa);
+  const ownerAliases=await jidAliases(wa,metadata.owner,metadata.ownerPn);
+  let connectedAccountIsParticipant=false;
+  let connectedAccountIsAdmin=false;
+  for(const participant of metadata.participants){
+    const aliases=await jidAliases(wa,participant.id,participant.phoneNumber,participant.lid);
+    if(![...aliases].some(alias=>selfAliases.has(alias)))continue;
+    connectedAccountIsParticipant=true;
+    const isOwner=[...aliases].some(alias=>ownerAliases.has(alias));
+    connectedAccountIsAdmin=isOwner||participant.admin==="admin"||participant.admin==="superadmin"||participant.isAdmin===true||participant.isSuperAdmin===true;
+    break;
+  }
+  const picture=await cachedProfilePictureUrl(wa,normalized,refreshImage);
+  return {
+    id:normalized,
+    subject:String(metadata.subject||"Grupo WhatsApp"),
+    description:metadata.desc?String(metadata.desc):null,
+    linkedParentId:normalizeJid(String(metadata.linkedParent||""))||null,
+    isCommunity:metadata.isCommunity===true,
+    participantCount:metadata.participants.length,
+    connectedAccountIsParticipant,
+    connectedAccountIsAdmin,
+    profile_picture_url:picture||null,
+  };
 }
 
 export async function groupParticipants(jid:string,configuredJid:string){
