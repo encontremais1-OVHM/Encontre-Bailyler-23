@@ -392,7 +392,7 @@ let communitySnapshotCooldownMs=60_000;
 const profilePictureCache=new Map<string,{url:string|null;expiresAt:number}>();
 const profilePictureInFlight=new Map<string,Promise<string|null>>();
 function isRateLimitError(error:unknown){const message=error instanceof Error?error.message:String(error??"");return /rate[-_ ]?overlimit|rate.?limit|too many requests|http.?429/i.test(message);}
-async function cachedProfilePictureUrl(wa:any,jid:string):Promise<string|null>{const key=normalizeJid(jid);const cached=profilePictureCache.get(key);if(cached&&cached.expiresAt>Date.now())return cached.url;const pending=profilePictureInFlight.get(key);if(pending)return pending;const task=Promise.resolve().then(()=>wa.profilePictureUrl(jid,"image")).then((url:any)=>typeof url==="string"?url:null).catch(()=>null).then((url)=>{profilePictureCache.set(key,{url,expiresAt:Date.now()+10*60*1000});return url;}).finally(()=>profilePictureInFlight.delete(key));profilePictureInFlight.set(key,task);return task;}
+async function cachedProfilePictureUrl(wa:any,jid:string,forceRefresh=false):Promise<string|null>{const key=normalizeJid(jid);const cached=profilePictureCache.get(key);if(!forceRefresh&&cached&&cached.expiresAt>Date.now())return cached.url;const pending=profilePictureInFlight.get(key);if(pending)return pending;const task=Promise.resolve().then(()=>wa.profilePictureUrl(jid,"image")).then((url:any)=>typeof url==="string"?url:null).catch(()=>null).then((url)=>{profilePictureCache.set(key,{url,expiresAt:Date.now()+10*60*1000});return url;}).finally(()=>profilePictureInFlight.delete(key));profilePictureInFlight.set(key,task);return task;}
 async function fetchCommunitySnapshot(wa:any,jid:string):Promise<CommunitySnapshot>{
   const now=Date.now();const cached=communitySnapshotCache?.socket===wa?communitySnapshotCache:null;
   if(cached&&now-cached.fetchedAt<5*60_000)return cached.snapshot;
@@ -777,7 +777,7 @@ export async function participantAction(jid:string,phone:string,action:"add"|"re
   return {phone:normalized,action,status:"request_submitted",jid:target,communityJid,whatsappStatus:waStatus,removesFromLinkedGroups:true};
 }
 
-export async function listCommunities(configuredJid:string){
+export async function listCommunities(configuredJid:string,refreshImages=false){
   const wa=requireSocket() as any;
   const snapshot=await fetchCommunitySnapshot(wa,configuredJid);
   const groups=snapshot.groups;
@@ -813,10 +813,10 @@ export async function listCommunities(configuredJid:string){
     const isAdmin=adminStatus==="admin"?true:adminStatus==="not_admin"?false:null;
     const isOwner=adminStatus==="admin"?await isSelfOwner(meta.owner,meta.ownerPn).catch(()=>false):false;
     const subgroups=groups.filter(g=>normalizeJid(String(g.linkedParent||""))===id);
-    const profile=await cachedProfilePictureUrl(wa,id);
+    const profile=await cachedProfilePictureUrl(wa,id,refreshImages);
     const childrenWithPictures=[];
     for(const childGroup of subgroups){
-      const childPicture=await cachedProfilePictureUrl(wa,String(childGroup.id));
+      const childPicture=await cachedProfilePictureUrl(wa,String(childGroup.id),refreshImages);
       childrenWithPictures.push({
         id:String(childGroup.id),
         subject:String(childGroup.subject||"Grupo WhatsApp"),
