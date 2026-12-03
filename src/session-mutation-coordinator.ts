@@ -182,6 +182,27 @@ export class SessionMutationCoordinator {
     return execution;
   }
 
+  /**
+   * Read-only WhatsApp inspections share the FIFO socket lane but must not
+   * consume the participant-mutation cooldown. Admin verification otherwise
+   * waits 30s and outlives the Netlify request timeout.
+   */
+  async runInspection<T>(label: string, task: () => Promise<T>): Promise<T> {
+    await this.ready;
+    this.pending += 1;
+    const execution = this.tail.then(async () => {
+      this.pending = Math.max(0, this.pending - 1);
+      this.inFlight = true;
+      try {
+        return await task();
+      } finally {
+        this.inFlight = false;
+      }
+    });
+    this.tail = execution.then(() => undefined, () => undefined);
+    return execution;
+  }
+
   async readStatus() {
     await this.ready;
     return this.snapshot();
